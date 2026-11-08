@@ -242,6 +242,7 @@ static void waylandFree(void)
   waylandInputFree();
   waylandOutputFree();
   waylandColorMgmtFree();
+  waylandActivationFree();
   waylandRegistryFree();
   waylandCursorFree();
   waylandPollFree();
