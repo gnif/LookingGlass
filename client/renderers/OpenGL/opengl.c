@@ -1307,6 +1307,7 @@ static void updateMouseShape(struct Inst * this)
   }
 
   this->mouseUpdate = true;
+  this->newShape = false;
   LG_UNLOCK(this->mouseLock);
 }
 
