@@ -38,6 +38,7 @@ void waylandActivationFree(void)
   if (wlWm.xdgActivation)
   {
     xdg_activation_v1_destroy(wlWm.xdgActivation);
+    wlWm.xdgActivation = NULL;
   }
 }
 
