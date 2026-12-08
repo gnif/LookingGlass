@@ -60,6 +60,10 @@ Common options
    * - ``lgmp:allowDMA``
      - ``yes``
      - Permit direct GPU imports when supported
+   * - ``lgmp:invalidateCache``
+     - ``no``
+     - Evict frame data from the CPU cache before reading it; enable if the
+       picture shows short stale dashes (e.g. Intel iGPU SR-IOV guests)
    * - ``spice:enable``
      - ``yes``
      - Enable the built-in SPICE transport and fallback services
