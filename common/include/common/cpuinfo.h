@@ -39,6 +39,7 @@ typedef struct
   bool xsave, osxsave;
   bool avx, avx2;
   bool bmi1, bmi2;
+  bool clflushopt;
 }
 CPUInfoFeatures;
 

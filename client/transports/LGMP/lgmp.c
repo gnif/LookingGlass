@@ -28,6 +28,8 @@
 #include <LGProtocol/LGMPConfig.h>
 #include "common/debug.h"
 #include "common/event.h"
+#include "common/cpuinfo.h"
+#include "common/framebuffer.h"
 #include "common/ivshmem.h"
 #include "common/locking.h"
 #include "common/option.h"
@@ -37,6 +39,7 @@
 #include <lgmp/client.h>
 
 #include <dirent.h>
+#include <immintrin.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -65,6 +68,25 @@ struct DMAFrameInfo
 };
 
 #define LGMP_FRAME_LEASE_COUNT (LGMP_Q_FRAME_LEN + 1)
+
+/* Frames of damage history kept to work out which rows of a frame buffer
+ * may be stale in the CPU cache when invalidateCache is enabled. */
+#define LGMP_CACHE_HISTORY 16
+
+struct LGMPCacheDamage
+{
+  uint32_t             serial;
+  bool                 valid;
+  bool                 full;
+  uint32_t             count;
+  KVMFRFrameDamageRect rects[KVMFR_MAX_DAMAGE_RECTS];
+};
+
+struct LGMPCacheBuffer
+{
+  const KVMFRFrame * frame;
+  uint32_t           serial;
+};
 
 struct LGMPFrameLease
 {
@@ -155,6 +177,14 @@ struct LG_Transport
   struct LGMPFrameLease   frameLease[LGMP_FRAME_LEASE_COUNT];
 
   struct DMAFrameInfo dma[LGMP_Q_FRAME_BUFFER_LEN];
+
+  bool                   invalidateCache;
+  bool                   hasClflushopt;
+  struct LGMPCacheDamage cacheDamage[LGMP_CACHE_HISTORY];
+  struct LGMPCacheBuffer cacheBuffer[LGMP_Q_FRAME_BUFFER_LEN];
+  unsigned               cacheBufferNext;
+  uint8_t              * cacheRows;
+  size_t                 cacheRowsSize;
   uint8_t             * pointerData;
   size_t                pointerDataSize;
   KVMFRColorTransform   pointerColorTransform;
@@ -497,6 +527,15 @@ static void lgmp_setup(void)
       .type        = OPTION_TYPE_INT,
       .value.x_int = 1000,
     },
+    {
+      .module       = "lgmp",
+      .name         = "invalidateCache",
+      .description  = "Evict frame data from the CPU cache before it is "
+        "read, fixes stale 64-byte dashes when the guest GPU's IOMMU lacks "
+        "snoop control (e.g. Intel iGPU SR-IOV)",
+      .type         = OPTION_TYPE_BOOL,
+      .value.x_bool = false,
+    },
     {0}
   };
 
@@ -658,6 +697,11 @@ static bool lgmp_create(LG_Transport ** result)
     return false;
 
   this->allowDMA       = option_get_bool("lgmp", "allowDMA");
+  this->invalidateCache = option_get_bool("lgmp", "invalidateCache");
+  this->hasClflushopt   = cpuInfo_getFeatures()->clflushopt;
+  if (this->invalidateCache)
+    DEBUG_INFO("Evicting frame data from the CPU cache before reads (%s)",
+        this->hasClflushopt ? "clflushopt" : "clflush");
   const int framePoll  = option_get_int("lgmp", "framePollInterval");
   const int cursorPoll = option_get_int("lgmp", "cursorPollInterval");
   if (framePoll < 0 || cursorPoll < 0)
@@ -829,6 +873,7 @@ static void lgmp_stopFrameLocked(struct LG_Transport * this)
   this->frameSerial      = 0;
   this->frameSerialValid = false;
   this->formatValid      = false;
+  memset(this->cacheBuffer, 0, sizeof(this->cacheBuffer));
 }
 
 static void lgmp_stopFrame(struct LG_Transport * this)
@@ -891,6 +936,7 @@ static void lgmp_destroyNow(LG_Transport * this)
   }
   lgmp_closeDMA(this);
   free(this->pointerData);
+  free(this->cacheRows);
   ivshmemClose(&this->shm);
   LG_LOCK_FREE(this->frameLock);
   LG_LOCK_FREE(this->pointerLock);
@@ -1111,6 +1157,7 @@ static LG_TransportStatus lgmp_connectInternal(LG_Transport * this,
       this->frameSerial            = 0;
       this->frameSerialValid       = false;
       this->formatValid            = false;
+      memset(this->cacheBuffer, 0, sizeof(this->cacheBuffer));
       lgmp_updateVideoStatus(this, (LGMPVideoStatusUpdate)
       {
         .frame   = true,
@@ -1917,6 +1964,141 @@ static int lgmp_getDMA(struct LG_Transport * this,
   return dma->fd;
 }
 
+/*
+ * Some guest GPUs write frames into shared memory through an IOMMU without
+ * snoop control (e.g. Intel iGPU SR-IOV virtual functions). Those writes do
+ * not invalidate the host CPU cache, so lines cached from an earlier read of
+ * the same frame buffer are served stale and show up as short 64-byte
+ * dashes. When enabled, evict every row that may have changed since the
+ * buffer was last delivered before handing the frame to the renderer.
+ */
+
+__attribute__((target("clflushopt")))
+static void lgmp_clflushoptRange(uintptr_t addr, uintptr_t end)
+{
+  for(; addr < end; addr += 64)
+    _mm_clflushopt((void *)addr);
+}
+
+static void lgmp_flushRange(LG_Transport * this, const uint8_t * data,
+    size_t size)
+{
+  uintptr_t       addr = (uintptr_t)data & ~(uintptr_t)63;
+  const uintptr_t end  = (uintptr_t)data + size;
+  if (this->hasClflushopt)
+    lgmp_clflushoptRange(addr, end);
+  else
+    for(; addr < end; addr += 64)
+      _mm_clflush((void *)addr);
+}
+
+static void lgmp_invalidateFrameCache(LG_Transport * this,
+    const KVMFRFrame * sharedFrame, const KVMFRFrame * frame,
+    const uint8_t * data, size_t dataSize, bool fullDamage)
+{
+  const uint32_t serial = frame->frameSerial;
+  const uint32_t height = frame->dataHeight;
+  const size_t   pitch  = frame->pitch;
+
+  struct LGMPCacheDamage * damage =
+    &this->cacheDamage[serial % LGMP_CACHE_HISTORY];
+  damage->serial = serial;
+  damage->valid  = true;
+  damage->full   = fullDamage ||
+    frame->damageRectsCount > KVMFR_MAX_DAMAGE_RECTS;
+  damage->count  = damage->full ? 0 : frame->damageRectsCount;
+  memcpy(damage->rects, frame->damageRects,
+      damage->count * sizeof(*damage->rects));
+
+  struct LGMPCacheBuffer * buffer = NULL;
+  for (unsigned i = 0; i < LGMP_Q_FRAME_BUFFER_LEN; ++i)
+    if (this->cacheBuffer[i].frame == sharedFrame)
+    {
+      buffer = &this->cacheBuffer[i];
+      break;
+    }
+
+  /* Rows changed since this buffer was last delivered may be stale; if the
+   * history does not cover that span, the whole buffer may be. */
+  bool full = !buffer ||
+    (uint32_t)(serial - buffer->serial) > LGMP_CACHE_HISTORY ||
+    !lgmp_frameSerialNewer(serial, buffer->serial);
+
+  if (!full)
+  {
+    if (this->cacheRowsSize < height)
+    {
+      uint8_t * rows = realloc(this->cacheRows, height);
+      if (!rows)
+        full = true;
+      else
+      {
+        this->cacheRows     = rows;
+        this->cacheRowsSize = height;
+      }
+    }
+
+    if (!full)
+    {
+      memset(this->cacheRows, 0, height);
+      for (uint32_t s = buffer->serial + 1; !full; ++s)
+      {
+        const struct LGMPCacheDamage * d =
+          &this->cacheDamage[s % LGMP_CACHE_HISTORY];
+        if (!d->valid || d->serial != s || d->full)
+        {
+          full = true;
+          break;
+        }
+
+        for (uint32_t i = 0; i < d->count; ++i)
+        {
+          const KVMFRFrameDamageRect * r = d->rects + i;
+          const uint32_t end = r->y + r->height < height ?
+            r->y + r->height : height;
+          for (uint32_t y = r->y; y < end; ++y)
+            this->cacheRows[y] = 1;
+        }
+
+        if (s == serial)
+          break;
+      }
+    }
+  }
+
+  if (full)
+    lgmp_flushRange(this, data, dataSize);
+  else
+    for (uint32_t y = 0; y < height;)
+    {
+      if (!this->cacheRows[y])
+      {
+        ++y;
+        continue;
+      }
+
+      const uint32_t start = y;
+      while (y < height && this->cacheRows[y])
+        ++y;
+
+      const size_t offset = start * pitch;
+      const size_t size   = (y - start) * pitch;
+      if (offset < dataSize)
+        lgmp_flushRange(this, data + offset,
+            size < dataSize - offset ? size : dataSize - offset);
+    }
+  _mm_mfence();
+
+  if (!buffer)
+  {
+    buffer = &this->cacheBuffer[this->cacheBufferNext];
+    this->cacheBufferNext =
+      (this->cacheBufferNext + 1) % LGMP_Q_FRAME_BUFFER_LEN;
+    buffer->frame = sharedFrame;
+  }
+  buffer->serial = serial;
+}
+
 static void lgmp_releaseFrameLease(void * opaque, uint64_t handle);
 static bool lgmp_frameTimingReady(const KVMFRFrame * frame);
 
@@ -2106,6 +2288,11 @@ static LG_TransportStatus lgmp_nextFrameLocked(LG_Transport * this,
   }
   else if (!fullDamage)
     DEBUG_WARN("Invalid damage rectangles, forcing a full update");
+
+  if (this->invalidateCache && result->dmaFD < 0)
+    lgmp_invalidateFrameCache(this, selected->sharedFrame, frame,
+        framebuffer_get_buffer(result->framebuffer), selected->dataSize,
+        fullDamage);
 
   lease->queue = selected->queue;
   lease->frame = selected->sharedFrame;

@@ -87,6 +87,7 @@ const CPUInfoFeatures * cpuInfo_getFeatures(void)
   features.avx2 = cpuid[1] & (1 << 5);
   features.bmi1 = cpuid[2] & (1 << 3);
   features.bmi2 = cpuid[2] & (1 << 8);
+  features.clflushopt = cpuid[1] & (1 << 23);
 
   if (features.osxsave && features.avx)
   {
