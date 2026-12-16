@@ -21,6 +21,7 @@
 #include "transport/CInputHub.h"
 
 #include "input/IInputSink.h"
+#include "ipc/CPipeServer.h"
 #include "Seq.h"
 
 static bool SameClient(const SourceKey& left, const SourceKey& right)
@@ -551,6 +552,7 @@ InputTargetState CInputHub::GetState(const SourceKey& source)
     return result;
   if (!BindingValid(source))
     return result;
+  result.pointerHint = g_pipe.GetPointerHint();
   result.keyboardLEDsValid = m_sink->GetKeyboardLEDs(
     result.keyboardLEDs);
   if (!m_owner.backend)

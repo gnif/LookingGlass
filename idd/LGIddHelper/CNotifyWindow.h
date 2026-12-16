@@ -43,6 +43,8 @@ class CNotifyWindow : public CWindow
   HMENU m_menu;
   std::atomic_bool closeRequested;
   bool m_recoveryActive;
+  bool m_pointerSessionLocked = false;
+  bool m_pointerSessionNotifications = false;
   std::unique_ptr<CConfigWindow> m_config;
   std::unique_ptr<CClipboardManager> m_clipboard;
 

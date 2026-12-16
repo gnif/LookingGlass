@@ -44,14 +44,17 @@ struct LGPipeMsg
     CLIPBOARD_READY,
     CLIPBOARD_KICK,
     CLIPBOARD_RESET,
-    HELLO
+    HELLO,
+    POINTER_HINT_SUBSCRIBE,
+    POINTER_HINT
   }
   type;
 
   enum : uint32_t
   {
     RECOVERY_ACTIVE  = 0x1U,
-    PROTOCOL_VERSION = 3U
+    PROTOCOL_VERSION = 3U,
+    POINTER_HINT_VERSION = 1U
   };
 
   union
@@ -127,6 +130,23 @@ struct LGPipeMsg
       uint64_t authorityId[2];
     }
     hello;
+
+    struct
+    {
+      uint32_t version;
+      uint32_t subscription;
+    }
+    pointerHintSubscribe;
+
+    struct
+    {
+      uint32_t subscription;
+      uint32_t sampledAtMs;
+      uint32_t sample;
+      uint32_t episode;
+      uint32_t mode;
+    }
+    pointerHint;
   };
 };
 #pragma pack(pop)

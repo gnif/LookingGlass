@@ -22,6 +22,8 @@
 #include "CClipboardRing.h"
 #include "CDebug.h"
 #include "CSRWLock.h"
+#include "Seq.h"
+#include "common/KVMFRPointerHint.h"
 #include "display/CDeviceContext.h"
 
 #include <sddl.h>
@@ -192,6 +194,7 @@ bool CPipeServer::ClearClipboardAuthorityInternal(
     m_authorityId[1]          = 0;
     m_pendingClipboardMapping = nullptr;
     m_pendingClipboardEpoch   = 0;
+    m_pointerHint            = {};
     m_clientAuthorityId[0]    = 0;
     m_clientAuthorityId[1]    = 0;
 
@@ -353,6 +356,19 @@ void CPipeServer::OnPipeConnected()
     ERROR_SUCCESS : ERROR_INVALID_DATA;
   m_endpoint.Send(&clipboardReady, sizeof(clipboardReady));
 
+  LGPipeMsg subscribe = {};
+  subscribe.size = sizeof(subscribe);
+  subscribe.type = LGPipeMsg::POINTER_HINT_SUBSCRIBE;
+  subscribe.pointerHintSubscribe.version = LGPipeMsg::POINTER_HINT_VERSION;
+  {
+    CSRWExclusiveLock lock(m_authorityLock);
+    m_pointerHint   = {};
+    m_helperSample  = 0;
+    m_helperEpisode = 0;
+    subscribe.pointerHintSubscribe.subscription = Seq::Inc(m_pointerSubscription);
+  }
+  m_endpoint.Send(&subscribe, sizeof(subscribe));
+
   CSRWExclusiveLock lock(m_queueLock);
   std::vector<LGPipeMsg> queued;
   queued.swap(m_queue);
@@ -382,6 +398,7 @@ void CPipeServer::OnPipeDisconnected()
       CloseHandle(m_pendingClipboardMapping);
     m_pendingClipboardMapping = nullptr;
     m_pendingClipboardEpoch   = 0;
+    m_pointerHint             = {};
     m_clientAuthorityId[0]    = 0;
     m_clientAuthorityId[1]    = 0;
   }
@@ -408,6 +425,8 @@ void CPipeServer::OnPipeDisconnected()
       m_recoveryRoute     = m_recoveryActiveRoute;
       m_recoveryRequest   = m_recoveryActiveRequest;
       m_recoveryReplaySafe = true;
+      CSRWExclusiveLock authorityLock(m_authorityLock);
+      m_pointerRecovery = true;
     }
 
     m_recoveryPending      = false;
@@ -439,6 +458,38 @@ bool CPipeServer::OnPipeMessage(const void * message, size_t size)
     case LGPipeMsg::RECOVERY_NO_DISPLAY:
       HandleRecovery(msg);
       return true;
+
+    case LGPipeMsg::POINTER_HINT:
+    {
+      CSRWExclusiveLock lock(m_authorityLock);
+      const auto& hint = msg.pointerHint;
+      const uint64_t now = GetTickCount64();
+      const uint32_t age = static_cast<uint32_t>(now) - hint.sampledAtMs;
+      if (!m_clientAuthorityId[0] || !m_clientAuthorityId[1] ||
+          m_clientAuthorityId[0] != m_authorityId[0] ||
+          m_clientAuthorityId[1] != m_authorityId[1] ||
+          !hint.subscription || hint.subscription != m_pointerSubscription ||
+          !hint.sample || (m_helperSample &&
+            static_cast<int32_t>(hint.sample - m_helperSample) <= 0) ||
+          age >= KVMFR_INPUT_POINTER_HINT_MAX_AGE_MS ||
+          hint.mode > KVMFR_INPUT_POINTER_HIDDEN ||
+          (hint.mode == KVMFR_INPUT_POINTER_HIDDEN && !hint.episode))
+        return true;
+
+      m_helperSample = hint.sample;
+      if (m_pointerRecovery)
+        return true;
+      if (hint.mode == KVMFR_INPUT_POINTER_HIDDEN &&
+          (m_pointerHint.mode != hint.mode || m_helperEpisode != hint.episode))
+        Seq::Inc(m_pointerEpisode);
+
+      m_helperEpisode = hint.episode;
+      m_pointerHint.sampledAtMs = now - age;
+      m_pointerHint.sample      = Seq::Inc(m_pointerSample);
+      m_pointerHint.episode     = m_pointerEpisode;
+      m_pointerHint.mode        = static_cast<uint8_t>(hint.mode);
+      return true;
+    }
 
     case LGPipeMsg::CLIPBOARD_SETUP:
       // Legacy SETUP names a handle in this process. Never interpret a value
@@ -474,6 +525,16 @@ bool CPipeServer::OnPipeMessage(const void * message, size_t size)
       DEBUG_ERROR("Unknown message type %d", msg.type);
       return false;
   }
+}
+
+InputPointerHint CPipeServer::GetPointerHint()
+{
+  CSRWSharedLock lock(m_authorityLock);
+  if (!m_pointerHint.sample || m_pointerRecovery ||
+      GetTickCount64() - m_pointerHint.sampledAtMs >=
+        KVMFR_INPUT_POINTER_HINT_MAX_AGE_MS)
+    return {};
+  return m_pointerHint;
 }
 
 bool CPipeServer::ClipboardKick(uint64_t epoch)
@@ -588,6 +649,11 @@ void CPipeServer::SetRecoveryHandler(
 {
   CSRWExclusiveLock queueLock(m_queueLock);
   CSRWExclusiveLock recoveryLock(m_recoveryLock);
+  {
+    CSRWExclusiveLock authorityLock(m_authorityLock);
+    m_pointerHint = {};
+    m_pointerRecovery = false;
+  }
   m_recoveryRoute         = 0;
   m_recoveryValid         = false;
   m_recoveryPending       = false;
@@ -610,6 +676,11 @@ void CPipeServer::ClearRecoveryHandler(void * opaque)
   if (m_recoveryOpaque != opaque)
     return;
 
+  {
+    CSRWExclusiveLock authorityLock(m_authorityLock);
+    m_pointerHint = {};
+    m_pointerRecovery = false;
+  }
   m_recoveryRoute         = 0;
   m_recoveryValid         = false;
   m_recoveryPending       = false;
@@ -734,6 +805,11 @@ CPipeServer::RecoveryDispatch CPipeServer::SetRecovery(
     m_recoveryActiveRoute   = route;
     m_recoveryActiveRequest = msg;
   }
+  {
+    CSRWExclusiveLock lock(m_authorityLock);
+    m_pointerRecovery = active;
+    m_pointerHint = {};
+  }
   m_recoveryPending = m_endpoint.Send(&msg, sizeof(msg));
   if (m_recoveryPending)
     return RecoveryDispatch::SENT;
@@ -748,5 +824,10 @@ CPipeServer::RecoveryDispatch CPipeServer::SetRecovery(
   m_recoveryReplaySafe = previousReplaySafe;
   m_recoveryRoute      = previousRoute;
   m_recoveryRequest    = previousRequest;
+  {
+    CSRWExclusiveLock authorityLock(m_authorityLock);
+    m_pointerRecovery = previousValid &&
+      (previousRequest.recovery.request & LGPipeMsg::RECOVERY_ACTIVE);
+  }
   return RecoveryDispatch::UNAVAILABLE;
 }

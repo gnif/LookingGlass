@@ -25,6 +25,8 @@
 #include "CNotifyWindow.h"
 #include "CRegistrySettings.h"
 #include "RefreshRate.h"
+#include "Seq.h"
+#include "common/KVMFRPointerHint.h"
 
 #include <setupapi.h>
 #include <tchar.h>
@@ -40,6 +42,7 @@ namespace
   static const DWORD    RECOVERY_ACCESS_DELAY_MS = 250;
   static const unsigned DISPLAY_MODE_ATTEMPTS    = 20;
   static const DWORD    DISPLAY_MODE_DELAY_MS    = 100;
+  static constexpr uint64_t POINTER_HINT_HEARTBEAT_MS = 150;
 
   struct DisplayState
   {
@@ -449,6 +452,9 @@ bool CPipeClient::Init()
     return false;
   }
 
+  if (!StartPointerSender())
+    DEBUG_WARN("Automatic mouse capture feedback is unavailable");
+
   m_endpoint.SetHandler(this);
   if (m_endpoint.Start(
     LG_PIPE_NAME,
@@ -457,6 +463,7 @@ bool CPipeClient::Init()
     return true;
 
   StopDisplayModeThread();
+  StopPointerSender();
   {
     CSRWExclusiveLock lock(m_clipboardSetupLock);
     ResetClipboardSetupLocked();
@@ -468,10 +475,135 @@ void CPipeClient::DeInit()
 {
   // Stop first so no endpoint callback can race mapping teardown.
   m_endpoint.Stop();
+  StopPointerSender();
   StopDisplayModeThread();
 
   CSRWExclusiveLock lock(m_clipboardSetupLock);
   ResetClipboardSetupLocked();
+}
+
+bool CPipeClient::StartPointerSender()
+{
+  m_pointerStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  m_pointerWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  if (m_pointerStop && m_pointerWake)
+    m_pointerThread = CreateThread(nullptr, 0, PointerSenderProc, this, 0, nullptr);
+  if (m_pointerThread)
+    return true;
+  StopPointerSender();
+  return false;
+}
+
+void CPipeClient::StopPointerSender()
+{
+  m_pointerSubscription.store(0, std::memory_order_release);
+  if (m_pointerStop)
+    SetEvent(m_pointerStop);
+  if (m_pointerThread)
+  {
+    WaitForSingleObject(m_pointerThread, INFINITE);
+    CloseHandle(m_pointerThread);
+  }
+  if (m_pointerWake)
+    CloseHandle(m_pointerWake);
+  if (m_pointerStop)
+    CloseHandle(m_pointerStop);
+
+  m_pointerThread = nullptr;
+  m_pointerWake   = nullptr;
+  m_pointerStop   = nullptr;
+  m_pointerPending = {};
+}
+
+DWORD WINAPI CPipeClient::PointerSenderProc(void * context)
+{
+  auto& client = *static_cast<CPipeClient *>(context);
+  const HANDLE handles[] = { client.m_pointerStop, client.m_pointerWake };
+  while (WaitForMultipleObjects(_countof(handles), handles, FALSE, INFINITE)
+      == WAIT_OBJECT_0 + 1)
+  {
+    LGPipeMsg message;
+    {
+      CSRWExclusiveLock lock(client.m_pointerLock);
+      message = client.m_pointerPending;
+      client.m_pointerPending = {};
+    }
+    if (message.size && message.pointerHint.subscription ==
+        client.m_pointerSubscription.load(std::memory_order_acquire))
+      client.m_endpoint.Send(&message, sizeof(message));
+  }
+  return 0;
+}
+
+void CPipeClient::PublishPointerHint(uint32_t subscription, uint32_t mode)
+{
+  const uint64_t now = GetTickCount64();
+  const bool subscriptionChanged = subscription != m_pointerPublishedSubscription;
+  const bool modeChanged = mode != m_pointerPublishedMode;
+  if (!subscriptionChanged && !modeChanged &&
+      now - m_pointerPublishedAt < POINTER_HINT_HEARTBEAT_MS)
+    return;
+  if (mode == KVMFR_INPUT_POINTER_HIDDEN &&
+      (subscriptionChanged || modeChanged))
+    Seq::Inc(m_pointerEpisode);
+
+  m_pointerPublishedSubscription = subscription;
+  m_pointerPublishedMode = mode;
+  m_pointerPublishedAt = now;
+  LGPipeMsg message = {};
+  message.size = sizeof(message);
+  message.type = LGPipeMsg::POINTER_HINT;
+  message.pointerHint.subscription = subscription;
+  message.pointerHint.sampledAtMs = static_cast<uint32_t>(now);
+  message.pointerHint.sample = Seq::Inc(m_pointerSample);
+  message.pointerHint.episode = m_pointerEpisode;
+  message.pointerHint.mode = mode;
+
+  CSRWExclusiveLock lock(m_pointerLock);
+  m_pointerPending = message;
+  SetEvent(m_pointerWake);
+}
+
+void CPipeClient::SamplePointerHint(bool sessionLocked)
+{
+  const uint32_t subscription =
+    m_pointerSubscription.load(std::memory_order_acquire);
+  if (!subscription)
+    return;
+
+  bool recovery;
+  {
+    CSRWSharedLock lock(m_displayLock);
+    recovery = m_recoveryActive;
+  }
+
+  DWORD session = 0;
+  if (sessionLocked || recovery ||
+      !ProcessIdToSessionId(GetCurrentProcessId(), &session) ||
+      session != WTSGetActiveConsoleSessionId())
+  {
+    PublishPointerHint(subscription, KVMFR_INPUT_POINTER_UNKNOWN);
+    return;
+  }
+
+  const HDESK inputDesktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+  const bool sameDesktop = inputDesktop &&
+    SameDesktop(GetThreadDesktop(GetCurrentThreadId()), inputDesktop);
+  if (inputDesktop)
+    CloseDesktop(inputDesktop);
+
+  CURSORINFO cursor = {};
+  cursor.cbSize = sizeof(cursor);
+  if (!sameDesktop || !GetCursorInfo(&cursor))
+  {
+    PublishPointerHint(subscription, KVMFR_INPUT_POINTER_UNKNOWN);
+    return;
+  }
+
+  const bool hidden = (cursor.flags & CURSOR_SUPPRESSED) ||
+    !(cursor.flags & CURSOR_SHOWING) || !cursor.hCursor;
+  PublishPointerHint(subscription, hidden ?
+    KVMFR_INPUT_POINTER_HIDDEN : KVMFR_INPUT_POINTER_VISIBLE);
 }
 
 bool CPipeClient::IsLGIddDeviceAttached()
@@ -814,6 +946,7 @@ void CPipeClient::OnPipeConnected()
 
 void CPipeClient::OnPipeDisconnected()
 {
+  m_pointerSubscription.store(0, std::memory_order_release);
   CSRWExclusiveLock lock(m_clipboardSetupLock);
   ResetClipboardSetupLocked();
 }
@@ -1089,6 +1222,13 @@ bool CPipeClient::OnPipeMessage(const void * message, size_t size)
 
   switch (msg.type)
   {
+    case LGPipeMsg::POINTER_HINT_SUBSCRIBE:
+      if (m_pointerThread && msg.pointerHintSubscribe.version ==
+          LGPipeMsg::POINTER_HINT_VERSION)
+        m_pointerSubscription.store(msg.pointerHintSubscribe.subscription,
+          std::memory_order_release);
+      return true;
+
     case LGPipeMsg::SETCURSORPOS:
       HandleSetCursorPos(msg);
       return true;
