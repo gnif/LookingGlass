@@ -419,6 +419,7 @@ void waylandGrabPointer(void);
 void waylandUngrabKeyboard(void);
 void waylandUngrabPointer(void);
 void waylandCapturePointer(void);
+bool waylandTryCapturePointer(void);
 void waylandUncapturePointer(void);
 bool waylandIsPointerGrabbed(void);
 bool waylandIsPointerCaptured(void);

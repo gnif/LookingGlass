@@ -420,6 +420,13 @@ static struct Option options[] =
   },
   {
     .module         = "input",
+    .name           = "autoCaptureMouse",
+    .description    = "Capture the mouse while the Windows guest cursor is hidden",
+    .type           = OPTION_TYPE_BOOL,
+    .value.x_bool   = false,
+  },
+  {
+    .module         = "input",
     .name           = "captureOnly",
     .description    = "Only enable guest input while in capture mode",
     .type           = OPTION_TYPE_BOOL,
@@ -707,6 +714,7 @@ bool config_load(int argc, char * argv[])
   g_params.mouseRedraw            = option_get_bool("input", "mouseRedraw"           );
   g_params.mouseTrace             = option_get_bool("input", "mouseTrace"            );
   g_params.autoCapture            = option_get_bool("input", "autoCapture"           );
+  g_params.autoCaptureMouse       = option_get_bool("input", "autoCaptureMouse"      );
   g_params.captureInputOnly       = option_get_bool("input", "captureOnly"           );
 
   if (g_params.jitRender && !g_params.mouseRedraw)

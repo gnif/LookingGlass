@@ -26,6 +26,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/timerfd.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -3471,6 +3474,96 @@ static void recoveryHandleMismatch(struct RecoveryPrompt * prompt,
     recoveryShowPrompt(prompt, mismatch, g_state.fallback != NULL);
 }
 
+static int l_pointerPoll  = -1;
+static int l_pointerEvent = -1;
+static int l_pointerTimer = -1;
+
+static void closePointerDispatch(void)
+{
+  if (l_pointerEvent >= 0)
+  {
+    lgInput_setPointerEventFD(-1);
+    close(l_pointerEvent);
+    l_pointerEvent = -1;
+  }
+  if (l_pointerTimer >= 0)
+  {
+    close(l_pointerTimer);
+    l_pointerTimer = -1;
+  }
+  if (l_pointerPoll >= 0)
+  {
+    close(l_pointerPoll);
+    l_pointerPoll = -1;
+  }
+}
+
+static void inputDispatch(void * unused)
+{
+  struct epoll_event events[3];
+  const int count = epoll_wait(l_pointerPoll, events, ARRAY_LENGTH(events), 0);
+  bool evdevReady = false;
+  for (int i = 0; i < count; ++i)
+  {
+    const int fd = events[i].data.fd;
+    if (fd == evdev_getEventFD())
+      evdevReady = true;
+    else
+    {
+      uint64_t value;
+      ssize_t result;
+      do
+        result = read(fd, &value, sizeof(value));
+      while (result < 0 && errno == EINTR);
+    }
+  }
+  core_updateAutoPointer(false);
+  if (evdevReady)
+    evdev_dispatch(NULL);
+}
+
+static LG_DSEventSource makeInputDispatch(void)
+{
+  const LG_DSEventSource evdev =
+  {
+    .fd = evdev_getEventFD(),
+    .callback = evdev_dispatch,
+  };
+  if (!g_params.autoCaptureMouse || !g_state.ds->tryCapturePointer)
+    return evdev;
+
+  l_pointerPoll  = epoll_create1(EPOLL_CLOEXEC);
+  l_pointerEvent = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  l_pointerTimer = timerfd_create(CLOCK_BOOTTIME, TFD_CLOEXEC | TFD_NONBLOCK);
+  if (l_pointerPoll < 0 || l_pointerEvent < 0 || l_pointerTimer < 0)
+    goto failure;
+
+  const int fds[] = { evdev.fd, l_pointerEvent, l_pointerTimer };
+  for (unsigned i = 0; i < ARRAY_LENGTH(fds); ++i)
+  {
+    struct epoll_event event = { .events = EPOLLIN, .data.fd = fds[i] };
+    if (fds[i] >= 0 && epoll_ctl(l_pointerPoll, EPOLL_CTL_ADD, fds[i], &event))
+      goto failure;
+  }
+
+  const struct itimerspec timer =
+  {
+    .it_value    = { .tv_nsec = 25000000 },
+    .it_interval = { .tv_nsec = 25000000 },
+  };
+  if (timerfd_settime(l_pointerTimer, 0, &timer, NULL))
+    goto failure;
+  lgInput_setPointerEventFD(l_pointerEvent);
+  return (LG_DSEventSource) { .fd = l_pointerPoll, .callback = inputDispatch };
+
+failure:
+  DEBUG_WARN("Failed to initialize automatic pointer capture events: %s",
+      strerror(errno));
+  closePointerDispatch();
+  g_params.autoCaptureMouse = false;
+  return evdev;
+}
+
 static MsgBoxHandle showSpiceInputHelp(void)
 {
   static bool done = false;
@@ -3767,12 +3860,7 @@ static int lg_run(void)
     .allowNoInput        = strcmp(g_params.transport, "test") == 0,
     .opengl              = needsOpenGL,
     .jitRender           = g_params.jitRender,
-    .eventSource         =
-    {
-      .fd       = evdev_getEventFD(),
-      .callback = evdev_dispatch,
-      .opaque   = NULL,
-    },
+    .eventSource         = makeInputDispatch(),
   };
 
   g_state.dsInitialized = g_state.ds->init(params);
@@ -4189,7 +4277,11 @@ static void lg_shutdown(void)
   // Stop external input callbacks before tearing down shared client state
   evdev_stop();
   if (g_state.ds && g_state.dsInitialized)
+  {
     g_state.ds->shutdown();
+    core_releaseAutoPointer();
+  }
+  closePointerDispatch();
 
   fallbackStop();
 

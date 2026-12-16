@@ -37,6 +37,7 @@
 #include <math.h>
 
 #define RESIZE_TIMEOUT (10 * 1000) // 10ms
+#define AUTO_POINTER_LOCK_TIMEOUT_US 250000ULL
 
 #define MTRACE(fmt, ...) \
   do \
@@ -165,7 +166,7 @@ void core_updateKeyboardGrab(void)
   const bool active       = g_state.focused && !app_isOverlayMode() &&
     (capture || (inputEnabled && (view || automatic)));
 
-  evdev_setGrab(active, localActive && g_cursor.grab);
+  evdev_setGrab(active, localActive && core_pointerRelative());
   core_updateKeyboardLEDsSync();
   if (active)
     g_state.ds->grabKeyboard();
@@ -277,6 +278,8 @@ void core_setCursorInView(bool enable)
 
 void core_handleGrabEvent(bool active)
 {
+  if (core_pointerTransition() || g_cursor.autoPointer == AUTO_POINTER_RELATIVE)
+    return;
   MTRACE("conf active=%d req=%d old=%d grab=%d", active,
       g_cursor.viewReq, g_cursor.inView, g_cursor.grab);
 
@@ -304,6 +307,178 @@ void core_handleGrabEvent(bool active)
   applyView(active, false);
   if (active)
     core_handleMouseAbsolute();
+}
+
+bool core_pointerRelative(void)
+{
+  return g_cursor.grab || g_cursor.autoPointer == AUTO_POINTER_RELATIVE;
+}
+
+bool core_pointerTransition(void)
+{
+  return !g_cursor.grab && (g_cursor.autoPointer == AUTO_POINTER_WAIT_LOCK ||
+    g_cursor.autoPointer == AUTO_POINTER_RELEASE);
+}
+
+static bool automaticPointerRequested(void)
+{
+  return g_cursor.autoPointer == AUTO_POINTER_WAIT_BUTTONS ||
+    g_cursor.autoPointer == AUTO_POINTER_WAIT_LOCK ||
+    g_cursor.autoPointer == AUTO_POINTER_RELATIVE;
+}
+
+static void stopAutoPointer(bool suppress, bool releaseButtons)
+{
+  if (!automaticPointerRequested())
+    return;
+
+  const enum AutoPointerState previous = g_cursor.autoPointer;
+  if (suppress)
+  {
+    g_cursor.autoPointerSuppressedBinding = g_cursor.autoPointerBinding;
+    g_cursor.autoPointerSuppressedEpisode = g_cursor.autoPointerEpisode;
+    g_cursor.autoPointerLeftView = false;
+  }
+
+  if (previous == AUTO_POINTER_WAIT_BUTTONS)
+  {
+    g_cursor.autoPointer = AUTO_POINTER_DESKTOP;
+    if (releaseButtons)
+      lgInput_releaseButtons();
+    return;
+  }
+
+  g_cursor.autoPointer = AUTO_POINTER_RELEASE;
+  g_cursor.autoPointerDeadline = 0;
+  g_cursor.acc = (struct DoublePoint) { 0 };
+  g_cursor.motionValid = false;
+  g_cursor.realign = true;
+  g_state.ds->uncapturePointer();
+  if (previous == AUTO_POINTER_RELATIVE)
+    lgInput_mouseModeBoundary(g_cursor.autoPointerBinding, LG_INPUT_LEAVE_RELATIVE);
+  if (releaseButtons)
+    lgInput_releaseButtons();
+  core_updateKeyboardGrab();
+  MTRACE("auto pointer release suppress=%d", suppress);
+}
+
+void core_releaseAutoPointer(void)
+{
+  if (automaticPointerRequested())
+    stopAutoPointer(false, true);
+  else if (g_cursor.autoPointer == AUTO_POINTER_RELEASE)
+    lgInput_releaseButtons();
+}
+
+bool core_suppressAutoPointer(void)
+{
+  if (!automaticPointerRequested())
+    return false;
+  stopAutoPointer(true, false);
+  return true;
+}
+
+void core_updateAutoPointer(bool newPosition)
+{
+  if (!g_params.autoCaptureMouse || !g_state.ds ||
+      !g_state.ds->tryCapturePointer ||
+      g_cursor.grab)
+    return;
+
+  const LG_InputPointerHint hint = lgInput_pointerHint();
+  const uint64_t now = microtimeBoot();
+  const bool fresh = hint.episode && now < hint.deadlineUs;
+  const bool eligible = app_isRunning() && g_state.focused && !app_isOverlayMode() &&
+    !g_params.captureInputOnly && core_inputEnabled() &&
+    g_state.haveSrcSize && g_state.posInfoValid && g_state.dstRect.valid;
+
+  if (automaticPointerRequested() &&
+      (!fresh || !eligible || !g_cursor.inWindow ||
+       (g_cursor.autoPointer != AUTO_POINTER_RELATIVE && !isInView()) ||
+       hint.binding != g_cursor.autoPointerBinding ||
+       hint.episode != g_cursor.autoPointerEpisode))
+    stopAutoPointer(false, !eligible || !g_cursor.inWindow ||
+      hint.binding != g_cursor.autoPointerBinding);
+
+  if (g_cursor.autoPointer == AUTO_POINTER_RELEASE)
+  {
+    if (lgInput_mouseButtonsHeld())
+      return;
+    if (!newPosition)
+    {
+      double x, y;
+      if (!eligible || !g_cursor.inWindow || !g_state.ds->getPointerPosition ||
+          !g_state.ds->getPointerPosition(&x, &y))
+        return;
+      core_handleMousePosition(x, y);
+      return;
+    }
+    g_cursor.autoPointer = AUTO_POINTER_DESKTOP;
+    /* Start again on a subsequent event, after the fresh desktop position. */
+    return;
+  }
+
+  if (g_cursor.autoPointer == AUTO_POINTER_DESKTOP)
+  {
+    const bool inView = g_cursor.inWindow && g_cursor.valid && isInView();
+    if (newPosition && eligible && !inView)
+      g_cursor.autoPointerLeftView = true;
+    if (!fresh || !eligible || !inView)
+      return;
+    if (g_cursor.autoPointerSuppressedEpisode == hint.episode &&
+        g_cursor.autoPointerSuppressedBinding == hint.binding)
+    {
+      if (!newPosition || !g_cursor.autoPointerLeftView)
+        return;
+      g_cursor.autoPointerSuppressedEpisode = 0;
+    }
+
+    g_cursor.autoPointerLeftView = false;
+    g_cursor.autoPointerBinding = hint.binding;
+    g_cursor.autoPointerEpisode = hint.episode;
+    g_cursor.autoPointer = AUTO_POINTER_WAIT_BUTTONS;
+  }
+
+  if (g_cursor.autoPointer == AUTO_POINTER_WAIT_BUTTONS)
+  {
+    /* Keep sending absolute motion until the button releases are queued. */
+    if (g_cursor.buttons || lgInput_mouseButtonsHeld())
+      return;
+
+    g_cursor.autoPointer = AUTO_POINTER_WAIT_LOCK;
+    g_cursor.autoPointerDeadline = now + AUTO_POINTER_LOCK_TIMEOUT_US;
+    cancelSurfaceExit("auto pointer");
+    cancelExit("auto pointer");
+    g_cursor.acc = (struct DoublePoint) { 0 };
+    g_cursor.motionValid = false;
+    core_setCursorInView(true);
+    lgInput_mouseModeBoundary(hint.binding, LG_INPUT_DROP_ABSOLUTE_MOTION);
+    if (!g_state.ds->tryCapturePointer())
+    {
+      stopAutoPointer(true, false);
+      return;
+    }
+  }
+
+  if (g_cursor.autoPointer == AUTO_POINTER_WAIT_LOCK)
+  {
+    if (now >= g_cursor.autoPointerDeadline)
+      stopAutoPointer(true, false);
+    else if (g_state.ds->isPointerCaptured())
+    {
+      if (!lgInput_mouseModeBoundary(hint.binding, LG_INPUT_ENTER_RELATIVE))
+      {
+        stopAutoPointer(true, false);
+        return;
+      }
+      g_cursor.autoPointer = AUTO_POINTER_RELATIVE;
+      MTRACE("auto pointer relative");
+      core_updateKeyboardGrab();
+    }
+  }
+  else if (g_cursor.autoPointer == AUTO_POINTER_RELATIVE &&
+      !g_state.ds->isPointerCaptured())
+    stopAutoPointer(true, false);
 }
 
 void core_setGrab(bool enable)
@@ -341,6 +516,8 @@ void core_setGrabQuiet(bool enable)
 
   if (enable)
   {
+    core_releaseAutoPointer();
+    g_cursor.autoPointer = AUTO_POINTER_DESKTOP;
     g_state.ignoreInput          = false;
     g_cursor.grab                = true;
     g_cursor.autoCaptureActive   = false;
@@ -742,7 +919,8 @@ void core_handleGuestMouseUpdate(void)
 
 static void handleMouseAbsolute(bool inputEnabled, bool absolute)
 {
-  if (g_cursor.grab || !g_cursor.inWindow || !g_cursor.valid ||
+  if (core_pointerRelative() || core_pointerTransition() ||
+      !g_cursor.inWindow || !g_cursor.valid ||
       !g_state.haveSrcSize || !g_state.posInfoValid ||
       !g_state.focused || g_cursor.realigning ||
       app_isOverlayMode() || !inputEnabled || !absolute)
@@ -789,6 +967,10 @@ void core_handleMousePosition(double x, double y)
   g_cursor.pos.y       = y;
   g_cursor.valid       = true;
   g_cursor.motionValid = true;
+
+  core_updateAutoPointer(true);
+  if (core_pointerTransition() || g_cursor.autoPointer == AUTO_POINTER_RELATIVE)
+    return;
 
   const bool inputEnabled = core_inputEnabled();
   const bool absolute     = inputEnabled &&
@@ -846,7 +1028,7 @@ void core_handleMousePosition(double x, double y)
 
 void core_handleMouseGrabbed(double ex, double ey)
 {
-  const bool active  = g_cursor.grab && g_state.ds->isPointerCaptured();
+  const bool active = core_pointerRelative() && g_state.ds->isPointerCaptured();
   const bool enabled = active && core_inputEnabled();
   MTRACE("captured delta=%.3f,%.3f active=%d enabled=%d", ex, ey,
       active, enabled);
@@ -878,6 +1060,9 @@ void core_handleMouseGrabbed(double ex, double ey)
 
 void core_handleMouseNormal(double ex, double ey)
 {
+  if (core_pointerTransition() || g_cursor.autoPointer == AUTO_POINTER_RELATIVE)
+    return;
+
   MTRACE("normal delta=%.3f,%.3f guest=%d,%d valid=%d inWin=%d "
       "inView=%d", ex, ey, g_cursor.guest.x, g_cursor.guest.y,
       g_cursor.guest.valid, g_cursor.inWindow, g_cursor.inView);
@@ -1162,6 +1347,7 @@ void core_updateOverlayState(void)
   if (app_isOverlayMode())
   {
     wasGrabbed = g_cursor.grab;
+    core_releaseAutoPointer();
 
     g_state.io->ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
     g_state.io->MousePos = (ImVec2) { g_cursor.pos.x, g_cursor.pos.y };

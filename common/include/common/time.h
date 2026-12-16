@@ -60,6 +60,15 @@ static inline uint64_t microtime(void)
 #endif
 }
 
+#if defined(__linux__)
+static inline uint64_t microtimeBoot(void)
+{
+  struct timespec time;
+  clock_gettime(CLOCK_BOOTTIME, &time);
+  return (uint64_t)time.tv_sec * 1000000ULL + time.tv_nsec / 1000ULL;
+}
+#endif
+
 static inline void nsleep(uint64_t ns)
 {
 #if defined(_WIN32)

@@ -251,6 +251,7 @@ struct AppParams
   bool                 mouseSmoothing;
   bool                 rawMouse;
   bool                 autoCapture;
+  bool                 autoCaptureMouse;
   bool                 captureInputOnly;
   bool                 showCursorDot;
   bool                 largeCursorDot;
@@ -294,6 +295,15 @@ struct CursorInfo
 
   /* true if the details in this struct are valid */
   bool valid;
+};
+
+enum AutoPointerState
+{
+  AUTO_POINTER_DESKTOP,
+  AUTO_POINTER_WAIT_BUTTONS,
+  AUTO_POINTER_WAIT_LOCK,
+  AUTO_POINTER_RELATIVE,
+  AUTO_POINTER_RELEASE,
 };
 
 struct CursorState
@@ -351,6 +361,14 @@ struct CursorState
 
   /* true if auto capture currently requests the keyboard */
   bool autoCaptureActive;
+
+  enum AutoPointerState autoPointer;
+  uint32_t autoPointerEpisode;
+  uint64_t autoPointerBinding;
+  uint64_t autoPointerDeadline;
+  uint32_t autoPointerSuppressedEpisode;
+  uint64_t autoPointerSuppressedBinding;
+  bool     autoPointerLeftView;
 
   /* the button state */
   unsigned int buttons;

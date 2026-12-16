@@ -111,7 +111,7 @@ bool app_isRunning(void)
 
 bool app_isCaptureMode(void)
 {
-  return g_cursor.grab;
+  return core_pointerRelative();
 }
 
 uint64_t app_mouseSeq(void)
@@ -282,6 +282,7 @@ void app_handleFocusEvent(bool focused)
 
   if (!focused)
   {
+    core_releaseAutoPointer();
     atomic_store_explicit(
         &g_state.keyModifiers, 0, memory_order_release);
     g_state.escapeActive = false;
@@ -341,7 +342,11 @@ void app_handleEnterEvent(bool entered)
   }
   else
   {
+    if (g_params.autoCaptureMouse && g_state.focused &&
+        g_cursor.autoPointer == AUTO_POINTER_DESKTOP)
+      g_cursor.autoPointerLeftView = true;
     g_cursor.inWindow = false;
+    core_releaseAutoPointer();
     core_setCursorInView(false);
 
     // stop the user being able to drag windows off the screen and work around
@@ -394,7 +399,9 @@ void app_handleButtonPressInternal(int button)
     return;
   }
 
-  if (!core_inputEnabled() || !g_cursor.inView || !g_cursor.viewReq)
+  core_updateAutoPointer(false);
+  if (core_pointerTransition() || !core_inputEnabled() ||
+      !g_cursor.inView || !g_cursor.viewReq)
     return;
 
   core_handleMouseAbsolute();
@@ -429,6 +436,7 @@ void app_handleButtonReleaseInternal(int button)
 
   if (!lgInput_mouseRelease(button))
     DEBUG_ERROR("app_handleButtonRelease: failed to send message");
+  core_updateAutoPointer(false);
 }
 
 void app_handleButtonRelease(int button)
@@ -544,7 +552,10 @@ void app_handleKeyReleaseInternal(int sc)
       if (!g_state.escapeHelp &&
           (g_cursor.grab || lgInput_available()) &&
           !app_isOverlayMode())
-        core_setGrab(!g_cursor.grab);
+      {
+        if (!core_suppressAutoPointer())
+          core_setGrab(!g_cursor.grab);
+      }
     }
 
     g_state.escapeActive = false;
@@ -672,7 +683,11 @@ void app_handleMouseRelative(double normx, double normy,
   if (app_isOverlayMode())
     return;
 
-  if (g_cursor.grab)
+  if (normx || normy || rawx || rawy)
+    core_updateAutoPointer(false);
+  if (core_pointerTransition())
+    return;
+  if (core_pointerRelative())
   {
     if (g_params.rawMouse)
       core_handleMouseGrabbed(rawx, rawy);
@@ -682,6 +697,11 @@ void app_handleMouseRelative(double normx, double normy,
   else
     if (g_cursor.inWindow)
       core_handleMouseNormal(normx, normy);
+}
+
+void app_handlePointerCaptureEvent(void)
+{
+  core_updateAutoPointer(false);
 }
 
 void app_handleGrabEvent(bool active)

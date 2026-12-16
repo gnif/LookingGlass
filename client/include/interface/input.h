@@ -39,6 +39,22 @@ enum
   LG_KEYBOARD_LED_KANA        = 0x10,
 };
 
+typedef struct LG_InputPointerHint
+{
+  uint32_t episode;
+  uint64_t deadlineUs;
+  uint64_t binding;
+}
+LG_InputPointerHint;
+
+typedef enum LG_InputMouseBoundary
+{
+  LG_INPUT_DROP_ABSOLUTE_MOTION,
+  LG_INPUT_ENTER_RELATIVE,
+  LG_INPUT_LEAVE_RELATIVE,
+}
+LG_InputMouseBoundary;
+
 typedef struct LG_InputStatus
 {
   bool     available;
@@ -46,6 +62,7 @@ typedef struct LG_InputStatus
   /* USB HID keyboard LED bits reported by the guest. */
   bool     keyboardLEDsValid;
   uint8_t  keyboardLEDs;
+  LG_InputPointerHint pointerHint;
 }
 LG_InputStatus;
 
@@ -72,6 +89,9 @@ typedef struct LG_InputOps
   /* Cancel any queued host-to-guest lock-state reconciliation. */
   void (*keyboardLEDsReset)(void * opaque);
 
+  /* Drop unpublished motion in the retiring format. When entering relative
+   * mode, queue a discrete zero-delta report before accepting buttons. */
+  bool (*mouseModeBoundary)(void * opaque, LG_InputMouseBoundary boundary);
   bool (*mouseMotion)(void * opaque, int32_t x, int32_t y);
   /* Position is in guest pixels and must be within the supplied dimensions. */
   bool (*mousePosition)(void * opaque, uint32_t x, uint32_t y,

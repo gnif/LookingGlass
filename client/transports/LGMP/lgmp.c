@@ -24,6 +24,7 @@
 #include "input.h"
 
 #include <LGProtocol/KVMFR.h>
+#include "common/KVMFRPointerHint.h"
 #include <LGProtocol/KVMFRRecovery.h>
 #include <LGProtocol/LGMPConfig.h>
 #include "common/debug.h"
@@ -144,6 +145,7 @@ struct LG_Transport
   bool     frameStopRequested;
   bool     frameScheduleSupported;
   atomic_bool inputSupported;
+  atomic_bool pointerHintSupported;
   atomic_bool clipboardSupported;
   uint64_t frameLeaseHandle;
   uint32_t frameGeneration;
@@ -670,6 +672,7 @@ static bool lgmp_create(LG_Transport ** result)
   this->cursorPollInterval = cursorPoll;
   atomic_init(&this->connected, false);
   atomic_init(&this->inputSupported, false);
+  atomic_init(&this->pointerHintSupported, false);
   atomic_init(&this->clipboardSupported, false);
   atomic_init(&this->destroyPending, false);
 
@@ -982,6 +985,8 @@ static bool lgmp_parseSession(struct LG_Transport * this,
     session->features |= LG_TRANSPORT_FEATURE_WINDOW_SIZE;
   if (header.features & KVMFR_FEATURE_FRAME_SCHEDULE)
     session->features |= LG_TRANSPORT_FEATURE_FRAME_SCHEDULE;
+  atomic_store_explicit(&this->pointerHintSupported,
+      (header.features & KVMFR_FEATURE_POINTER_HINT) != 0, memory_order_release);
   if (header.features & KVMFR_FEATURE_INPUT)
     session->features |= LG_TRANSPORT_FEATURE_INPUT;
   if (header.features & KVMFR_FEATURE_CLIPBOARD)
@@ -2601,8 +2606,13 @@ static const LG_InputOps * lgmp_getInputOps(LG_Transport * this,
 {
   *opaque = NULL;
   if (!atomic_load_explicit(&this->connected, memory_order_acquire) ||
-      !atomic_load_explicit(&this->inputSupported, memory_order_acquire) ||
-      !lgmpInput_connect(this->input, this->clientID))
+      !atomic_load_explicit(&this->inputSupported, memory_order_acquire))
+    return NULL;
+
+  const bool pointerHint = atomic_load_explicit(
+      &this->pointerHintSupported, memory_order_acquire) &&
+    option_get_bool("input", "autoCaptureMouse");
+  if (!lgmpInput_connect(this->input, this->clientID, pointerHint))
     return NULL;
 
   *opaque = this->input;

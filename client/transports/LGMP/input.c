@@ -22,7 +22,7 @@
 
 #include "kb.h"
 
-#include <LGProtocol/KVMFRInput.h>
+#include "common/KVMFRPointerHint.h"
 #include <LGProtocol/LGMPConfig.h>
 #include "common/debug.h"
 #include "common/event.h"
@@ -51,6 +51,8 @@
 #define INPUT_WORKER_RETRY_MS                1
 #define INPUT_STATS_INTERVAL_US              5000000
 #define INPUT_MAX_SPLIT_REPORTS              4
+#define INPUT_POINTER_HINT_MAX_LEASE_MS      350
+#define INPUT_POINTER_SUBSCRIBE_RETRY_US     1000000ULL
 #define INPUT_MOUSE_DELTA_MIN                \
   (INT16_MIN * INPUT_MAX_SPLIT_REPORTS)
 #define INPUT_MOUSE_DELTA_MAX                \
@@ -174,6 +176,12 @@ struct LGMPInput
   KVMFRInputStreamEndpoint streamEndpoint;
   uint32_t endpointGeneration;
   uint32_t statusSerial;
+  bool     pointerHintSupported;
+  bool     pointerNegotiated;
+  uint64_t pointerSubscribeAfter;
+  uint32_t pointerBinding;
+  uint32_t pointerSample;
+  LG_InputPointerHint pointerHint;
   uint32_t statusOwnerClientID;
   uint32_t statusOwnerGeneration;
   bool     ownerConfirmed;
@@ -324,13 +332,17 @@ static void updateKeyboardLEDPendingDeadline(
 
 static LG_InputStatus inputStatus(const LGMPInput * input)
 {
-  return (LG_InputStatus)
+  LG_InputStatus result =
   {
     .available         = input->available,
     .generation        = input->endpointGeneration,
     .keyboardLEDsValid = input->available && input->keyboardLEDsValid,
     .keyboardLEDs      = input->keyboardLEDs,
+    .pointerHint       = input->available && !input->ownerBlocked ?
+      input->pointerHint : (LG_InputPointerHint) { 0 },
   };
+  result.pointerHint.binding = input->pointerBinding;
+  return result;
 }
 
 static void notifyInputStatus(LGMPInput * input)
@@ -386,6 +398,7 @@ static void detachInputStream(LGMPInput * input)
   if (input->stream)
     lgmpClientStreamDetach(&input->stream);
   input->streamEndpointBound = false;
+  input->pointerHint = (LG_InputPointerHint) { 0 };
 }
 
 static void connectionFailed(LGMPInput * input, LGMP_STATUS status)
@@ -537,13 +550,13 @@ static bool coalesceMotion(LGMPInput * input,
   return true;
 }
 
-static bool discardPendingMotion(LGMPInput * input)
+static bool discardPendingMotion(LGMPInput * input, KVMFRInputMessageType type)
 {
   for (unsigned i = input->pendingCount; i > 0; --i)
   {
     const unsigned position = i - 1;
     struct LGMPInputPending * item = pendingAt(input, position);
-    if (!item->pureMotion)
+    if (!item->pureMotion || (type && item->message.type != type))
       continue;
 
     const uint32_t generation = item->message.generation;
@@ -591,7 +604,7 @@ static bool submitPayload(LGMPInput * input, KVMFRInputMessageType type,
     return false;
   }
   if (!pureMotion && input->pendingCount == INPUT_PENDING_LENGTH &&
-      !discardPendingMotion(input))
+      !discardPendingMotion(input, 0))
   {
     ++input->stats.counters.discreteOverflowFailures;
     return false;
@@ -871,7 +884,8 @@ static bool restoreInputState(LGMPInput * input, bool * wake)
   return true;
 }
 
-static bool validInputStatus(const KVMFRInputStatus * status)
+static bool validInputStatus(const LGMPInput * input,
+    const KVMFRInputStatus * status)
 {
   static const uint32_t capabilities =
     KVMFR_INPUT_CAP_MOUSE_RELATIVE |
@@ -887,8 +901,10 @@ static bool validInputStatus(const KVMFRInputStatus * status)
     KVMFR_INPUT_KEYBOARD_LED_COMPOSE |
     KVMFR_INPUT_KEYBOARD_LED_KANA;
 
-  const bool     supportedVersion    = status->version > 0 &&
-    status->version <= KVMFR_INPUT_VERSION;
+  const bool pointerVersion = status->version == KVMFR_INPUT_POINTER_HINT_VERSION;
+  const bool supportedVersion =
+    (status->version > 0 && status->version <= KVMFR_INPUT_VERSION) ||
+    (input->pointerHintSupported && input->pointerSubscribeAfter && pointerVersion);
   const bool     keyboardLEDsVersion =
     status->version >= KVMFR_INPUT_KEYBOARD_LEDS_VERSION;
   const uint32_t flags                = commonFlags |
@@ -909,11 +925,21 @@ static bool validInputStatus(const KVMFRInputStatus * status)
 
   if (status->keyboardLEDs & ~keyboardLEDs)
     return false;
-  for (size_t i = 0; i < sizeof(status->statusReserved); ++i)
+  if (pointerVersion &&
+      (status->statusReserved[0] > KVMFR_INPUT_POINTER_HIDDEN ||
+       (status->statusReserved[0] == KVMFR_INPUT_POINTER_HIDDEN &&
+        (!status->streamReserved[KVMFR_INPUT_POINTER_EPISODE] ||
+         !status->streamReserved[KVMFR_INPUT_POINTER_SAMPLE] ||
+         status->streamReserved[KVMFR_INPUT_POINTER_AGE_MS] >=
+           KVMFR_INPUT_POINTER_HINT_MAX_AGE_MS))))
+    return false;
+  for (size_t i = pointerVersion ? 1 : 0;
+      i < sizeof(status->statusReserved); ++i)
     if (status->statusReserved[i])
       return false;
 
-  for (size_t i = 0; i < sizeof(status->streamReserved) /
+  for (size_t i = pointerVersion ? KVMFR_INPUT_POINTER_WORD_COUNT : 0;
+      i < sizeof(status->streamReserved) /
       sizeof(status->streamReserved[0]); ++i)
     if (status->streamReserved[i])
       return false;
@@ -1066,6 +1092,7 @@ static bool reconcileInputStream(LGMPInput * input,
 static void applyInputStatus(LGMPInput * input,
     const KVMFRInputStatus * status, uint32_t serial, bool * wake)
 {
+  const LG_InputPointerHint oldHint = input->pointerHint;
   const bool     wasValid             = input->statusValid;
   const bool     wasAvailable         = input->available;
   const uint32_t oldCapabilities      = input->capabilities;
@@ -1083,6 +1110,7 @@ static void applyInputStatus(LGMPInput * input,
   bool           restore              = false;
 
   input->statusValid           = true;
+  input->pointerNegotiated     = status->version == KVMFR_INPUT_POINTER_HINT_VERSION;
   input->statusSerial          = serial;
   input->capabilities          = status->capabilities;
   input->endpointGeneration    = status->generation;
@@ -1165,6 +1193,38 @@ static void applyInputStatus(LGMPInput * input,
     input->ownerBlocked = false;
   }
 
+  if (endpointChanged || streamChanged)
+  {
+    if (++input->pointerBinding == 0)
+      ++input->pointerBinding;
+    input->pointerHint = (LG_InputPointerHint) { 0 };
+  }
+
+  const uint32_t sample = status->streamReserved[KVMFR_INPUT_POINTER_SAMPLE];
+  const bool newer = sample &&
+    (!input->pointerSample || (int32_t)(sample - input->pointerSample) > 0);
+  if (newer)
+    input->pointerSample = sample;
+
+  if (!available || input->ownerBlocked ||
+      status->version != KVMFR_INPUT_POINTER_HINT_VERSION ||
+      status->statusReserved[0] != KVMFR_INPUT_POINTER_HIDDEN)
+    input->pointerHint = (LG_InputPointerHint) { 0 };
+  else if (newer)
+  {
+    const uint32_t episode = status->streamReserved[KVMFR_INPUT_POINTER_EPISODE];
+    const uint32_t age = status->streamReserved[KVMFR_INPUT_POINTER_AGE_MS];
+    const uint32_t remaining = KVMFR_INPUT_POINTER_HINT_MAX_AGE_MS - age;
+    const uint32_t lease = remaining < INPUT_POINTER_HINT_MAX_LEASE_MS ?
+      remaining : INPUT_POINTER_HINT_MAX_LEASE_MS;
+    input->pointerHint = (LG_InputPointerHint)
+    {
+      .episode    = episode,
+      .deadlineUs = microtimeBoot() + lease * 1000,
+      .binding    = input->pointerBinding,
+    };
+  }
+
   if (restore && !restoreInputState(input, wake))
     discardProtocolState(input);
 
@@ -1172,7 +1232,10 @@ static void applyInputStatus(LGMPInput * input,
       oldCapabilities != status->capabilities ||
       oldGeneration != status->generation ||
       oldKeyboardLEDsValid != input->keyboardLEDsValid ||
-      oldKeyboardLEDs != input->keyboardLEDs)
+      oldKeyboardLEDs != input->keyboardLEDs ||
+      oldHint.episode != input->pointerHint.episode ||
+      oldHint.binding != input->pointerHint.binding ||
+      oldHint.deadlineUs != input->pointerHint.deadlineUs)
     input->notifyStatus = true;
 }
 
@@ -1211,7 +1274,7 @@ static void processInputStatus(LGMPInput * input, bool * wake)
   }
 
   const uint32_t serial = (uint32_t)message.udata;
-  if (!valid || !validInputStatus(&status))
+  if (!valid || !validInputStatus(input, &status))
   {
     DEBUG_WARN("Ignoring invalid LGMP input status");
     return;
@@ -1387,6 +1450,19 @@ static int inputThread(void * opaque)
     unsigned timeout = INPUT_WORKER_IDLE_MS;
     bool wake = false;
     LG_LOCK(input->lock);
+    const uint64_t subscriptionNow = microtime();
+    if (input->connected && input->pointerHintSupported &&
+        !input->pointerNegotiated && subscriptionNow >= input->pointerSubscribeAfter)
+    {
+      const KVMFRInputPointerSubscription request =
+      {
+        KVMFR_INPUT_POINTER_HINT_SUBSCRIBE,
+        KVMFR_INPUT_POINTER_HINT_VERSION
+      };
+      if (lgmpClientTrySendData(input->queue, &request, sizeof(request), NULL) ==
+          LGMP_OK)
+        input->pointerSubscribeAfter = subscriptionNow + INPUT_POINTER_SUBSCRIBE_RETRY_US;
+    }
     processInputStatus(input, &wake);
     const bool streamProgress = flushPending(input);
 
@@ -1479,7 +1555,7 @@ void lgmpInput_destroy(LGMPInput ** input)
   *input = NULL;
 }
 
-bool lgmpInput_connect(LGMPInput * input, uint32_t clientID)
+bool lgmpInput_connect(LGMPInput * input, uint32_t clientID, bool pointerHint)
 {
   if (!clientID)
     return false;
@@ -1536,6 +1612,12 @@ bool lgmpInput_connect(LGMPInput * input, uint32_t clientID)
     sizeof(input->streamEndpoint));
   input->endpointGeneration          = 0;
   input->statusSerial                = 0;
+  input->pointerHintSupported        = pointerHint;
+  input->pointerNegotiated          = false;
+  input->pointerSubscribeAfter      = 0;
+  input->pointerBinding              = 0;
+  input->pointerSample               = 0;
+  input->pointerHint                 = (LG_InputPointerHint) { 0 };
   input->statusOwnerClientID         = 0;
   input->statusOwnerGeneration       = 0;
   input->ownerConfirmed              = false;
@@ -1865,6 +1947,33 @@ static bool queueMouse(LGMPInput * input, enum LGMPInputMouseMode mode,
   return submitPayload(input, type, &payload, pureMotion, wake);
 }
 
+static bool inputMouseModeBoundary(void * opaque, LG_InputMouseBoundary boundary)
+{
+  LGMPInput * input = opaque;
+  bool wake = false;
+  LG_LOCK(input->lock);
+
+  const KVMFRInputMessageType retiring = boundary == LG_INPUT_LEAVE_RELATIVE ?
+    KVMFR_INPUT_MESSAGE_MOUSE_RELATIVE : KVMFR_INPUT_MESSAGE_MOUSE_ABSOLUTE;
+  while (discardPendingMotion(input, retiring))
+    ;
+
+  bool result = true;
+  if (boundary == LG_INPUT_ENTER_RELATIVE)
+  {
+    result = !input->mouseButtons && input->connected && input->available &&
+      !input->ownerBlocked && claim(input, &wake) &&
+      queueMouse(input, LGMP_INPUT_MOUSE_RELATIVE, 0, 0, 0, 0, false, &wake);
+    if (result)
+      input->mouseMode = LGMP_INPUT_MOUSE_RELATIVE;
+  }
+
+  LG_UNLOCK(input->lock);
+  if (wake)
+    lgSignalEvent(input->event);
+  return result;
+}
+
 static bool inputMouseMotion(void * opaque, int32_t x, int32_t y)
 {
   if (x < INPUT_MOUSE_DELTA_MIN || x > INPUT_MOUSE_DELTA_MAX ||
@@ -2075,6 +2184,7 @@ static const LG_InputOps INPUT_OPS =
   .keyUp             = inputKeyUp,
   .keyboardLEDs      = inputKeyboardLEDs,
   .keyboardLEDsReset = inputKeyboardLEDsReset,
+  .mouseModeBoundary = inputMouseModeBoundary,
   .mouseMotion       = inputMouseMotion,
   .mousePosition     = inputMousePosition,
   .mousePress        = inputMousePress,

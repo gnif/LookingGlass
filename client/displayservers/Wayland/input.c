@@ -215,6 +215,8 @@ static void lockedHandler(void * data,
     atomic_store_explicit(&wlWm.lockActive, true, memory_order_release);
   LG_UNLOCK(wlWm.surfaceLock);
   MTRACE("lock active=1 id=%u valid=%d", proxyId(pointer), valid);
+  if (valid)
+    app_handlePointerCaptureEvent();
 }
 
 static void unlockedHandler(void * data,
@@ -227,6 +229,8 @@ static void unlockedHandler(void * data,
     atomic_store_explicit(&wlWm.lockActive, false, memory_order_release);
   LG_UNLOCK(wlWm.surfaceLock);
   MTRACE("lock active=0 id=%u valid=%d", proxyId(pointer), valid);
+  if (valid)
+    app_handlePointerCaptureEvent();
 }
 
 static const struct zwp_locked_pointer_v1_listener lockedListener = {
@@ -629,6 +633,15 @@ void waylandUngrabPointer(void)
 void waylandCapturePointer(void)
 {
   ensureCapturePointer(true);
+}
+
+bool waylandTryCapturePointer(void)
+{
+  ensureCapturePointer(true);
+  LG_LOCK(wlWm.surfaceLock);
+  const bool pending = wlWm.lockedPointer != NULL;
+  LG_UNLOCK(wlWm.surfaceLock);
+  return pending;
 }
 
 void waylandUncapturePointer(void)

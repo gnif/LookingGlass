@@ -26,6 +26,7 @@
 #include "util.h"
 
 #include "common/debug.h"
+#include "common/time.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -44,6 +45,9 @@ enum EvType
   EV_VALID,
   EV_KEY_GRAB,
   EV_KEY_UNGRAB,
+  EV_ABSOLUTE,
+  EV_DROP_ABSOLUTE,
+  EV_MODE_RELATIVE,
 };
 
 struct Ev
@@ -71,6 +75,7 @@ static struct
   bool                  valid;
   bool                  captureGrab;
   bool                  keyboardGrabbed;
+  bool                  running;
   struct Ev             ev[256];
   unsigned int          count;
 }
@@ -189,6 +194,12 @@ static void capture(void)
   push(EV_CAPTURE, 0, 0, false);
 }
 
+static bool tryCapture(void)
+{
+  capture();
+  return true;
+}
+
 static void uncapture(void)
 {
   if (m.support == LG_DS_WARP_NONE)
@@ -232,6 +243,7 @@ static struct LG_DisplayServerOps ds = {
   .ungrabPointer       = ungrab,
   .isPointerGrabbed    = grabbed,
   .capturePointer      = capture,
+  .tryCapturePointer   = tryCapture,
   .uncapturePointer    = uncapture,
   .isPointerCaptured   = captured,
   .warpPointer         = warp,
@@ -259,7 +271,7 @@ bool app_isOverlayMode(void)
 
 bool app_isRunning(void)
 {
-  return false;
+  return m.running;
 }
 
 void app_invalidateWindow(bool full)
@@ -317,10 +329,9 @@ static bool inputMousePosition(void * opaque, uint32_t x, uint32_t y,
     uint32_t width, uint32_t height)
 {
   (void)opaque;
-  (void)x;
-  (void)y;
   (void)width;
   (void)height;
+  push(EV_ABSOLUTE, x, y, false);
   return true;
 }
 
@@ -677,6 +688,177 @@ static void testAutoCapture(void)
   CHECK(m.keyboardGrabbed);
   CHECK(count(EV_KEY_GRAB) == 0);
   CHECK(count(EV_KEY_UNGRAB) == 0);
+}
+
+struct PointerProvider
+{
+  bool absolute;
+  LG_InputStatusFn notify;
+  void * opaque;
+};
+
+static void pointerProviderListen(void * opaque,
+    LG_InputStatusFn callback, void * callbackOpaque)
+{
+  struct PointerProvider * provider = opaque;
+  provider->notify = callback;
+  provider->opaque = callbackOpaque;
+  const LG_InputStatus initial = { .available = true, .generation = 1 };
+  if (callback)
+    callback(callbackOpaque, &initial);
+}
+
+static bool pointerModeBoundary(void * opaque, LG_InputMouseBoundary boundary)
+{
+  (void)opaque;
+  if (boundary == LG_INPUT_DROP_ABSOLUTE_MOTION)
+    push(EV_DROP_ABSOLUTE, 0, 0, false);
+  else if (boundary == LG_INPUT_ENTER_RELATIVE)
+    push(EV_MODE_RELATIVE, 0, 0, false);
+  return true;
+}
+
+static void pointerHint(struct PointerProvider * provider, uint32_t episode,
+    uint64_t deadline, uint32_t generation)
+{
+  const LG_InputStatus status =
+  {
+    .available   = true,
+    .generation  = generation,
+    .pointerHint =
+    {
+      .episode = episode, .deadlineUs = deadline, .binding = generation,
+    },
+  };
+  provider->notify(provider->opaque, &status);
+}
+
+static void testAutoCaptureMouse(void)
+{
+  reset();
+  struct PointerProvider provider = { .absolute = true };
+  LG_InputOps ops = inputOps;
+  ops.setStatusListener = pointerProviderListen;
+  ops.mouseModeBoundary = pointerModeBoundary;
+  lgInput_setTransport(&ops, &provider);
+  lgInput_useTransport(true);
+  g_params.autoCaptureMouse = true;
+  m.running = true;
+  g_params.grabKeyboard = true;
+  const uint64_t fresh = microtimeBoot() + 1000000;
+
+  core_handleMousePosition(50, 50);
+  CHECK(count(EV_ABSOLUTE) == 1);
+
+  CHECK(lgInput_mousePress(1));
+  g_cursor.buttons = 1U << 1;
+  pointerHint(&provider, 1, fresh, 1);
+  core_updateAutoPointer(false);
+  CHECK(g_cursor.autoPointer == AUTO_POINTER_WAIT_BUTTONS);
+  CHECK(!core_pointerTransition());
+  CHECK(count(EV_CAPTURE) == 0);
+  core_handleMousePosition(51, 52);
+  CHECK(count(EV_ABSOLUTE) == 2);
+  g_cursor.buttons = 0;
+  core_updateAutoPointer(false);
+  CHECK(g_cursor.autoPointer == AUTO_POINTER_WAIT_BUTTONS);
+  CHECK(count(EV_DROP_ABSOLUTE) == 0);
+  CHECK(lgInput_mouseRelease(1));
+
+  core_updateAutoPointer(false);
+  CHECK(g_cursor.autoPointer == AUTO_POINTER_WAIT_LOCK);
+  CHECK(count(EV_CAPTURE) == 1);
+  CHECK(count(EV_DROP_ABSOLUTE) == 1);
+  CHECK(count(EV_MODE_RELATIVE) == 0);
+  core_handleMouseGrabbed(2, -2);
+  CHECK(count(EV_MOTION) == 0);
+
+  m.lock.on = true;
+  core_updateAutoPointer(false);
+  CHECK(g_cursor.autoPointer == AUTO_POINTER_RELATIVE);
+  CHECK(!g_cursor.grab);
+  CHECK(!m.keyboardGrabbed);
+  CHECK(count(EV_KEY_GRAB) == 0);
+  CHECK(count(EV_MODE_RELATIVE) == 1);
+  core_handleMouseGrabbed(2, -2);
+  CHECK(count(EV_MOTION) == 1);
+  CHECK(m.ev[first(EV_MOTION)].x == 2);
+  CHECK(m.ev[first(EV_MOTION)].y == -2);
+  CHECK(count(EV_ABSOLUTE) == 2);
+
+  /* Linux Alt+Tab gives the client a focus-loss event. */
+  g_state.focused = false;
+  core_releaseAutoPointer();
+  CHECK(count(EV_UNCAPTURE) == 1);
+  CHECK(!core_pointerRelative());
+  CHECK(!m.keyboardGrabbed);
+  core_updateAutoPointer(false);
+  CHECK(count(EV_CAPTURE) == 1);
+
+  g_state.focused = true;
+  core_handleMousePosition(50, 50);
+  CHECK(count(EV_ABSOLUTE) == 3);
+  core_updateAutoPointer(false);
+  CHECK(count(EV_CAPTURE) == 2);
+  CHECK(core_suppressAutoPointer());
+  core_handleMousePosition(51, 51);
+  pointerHint(&provider, 1, fresh + 5000, 1);
+  core_updateAutoPointer(false);
+  CHECK(count(EV_CAPTURE) == 2);
+
+  pointerHint(&provider, 2, fresh, 1);
+  core_updateAutoPointer(false);
+  CHECK(count(EV_CAPTURE) == 3);
+  /* A denied Wayland lock expires and the same episode cannot retry. */
+  g_cursor.autoPointerDeadline = 1;
+  core_updateAutoPointer(false);
+  CHECK(g_cursor.autoPointer == AUTO_POINTER_RELEASE);
+  core_handleMousePosition(52, 52);
+  core_updateAutoPointer(false);
+  CHECK(count(EV_CAPTURE) == 3);
+
+  pointerHint(&provider, 3, fresh, 1);
+  core_updateAutoPointer(false);
+  m.lock.on = true;
+  core_updateAutoPointer(false);
+  CHECK(core_pointerRelative());
+
+  const unsigned int absoluteCount = count(EV_ABSOLUTE);
+  pointerHint(&provider, 0, 0, 1);
+  core_updateAutoPointer(false);
+  CHECK(!core_pointerRelative());
+  CHECK(!m.lock.on);
+  core_handleMousePosition(53, 53);
+  CHECK(count(EV_ABSOLUTE) == absoluteCount + 1);
+
+  pointerHint(&provider, 4, fresh, 1);
+  core_updateAutoPointer(false);
+  m.lock.on = true;
+  core_updateAutoPointer(false);
+  CHECK(core_pointerRelative());
+  pointerHint(&provider, 4, 1, 1);
+  core_updateAutoPointer(false);
+  CHECK(!core_pointerRelative());
+  CHECK(!m.lock.on);
+
+  core_handleMousePosition(54, 54);
+  CHECK(lgInput_mousePress(1));
+  g_cursor.buttons = 1U << 1;
+  pointerHint(&provider, 5, fresh, 1);
+  core_updateAutoPointer(false);
+  CHECK(g_cursor.autoPointer == AUTO_POINTER_WAIT_BUTTONS);
+
+  pointerHint(&provider, 0, 0, 1);
+  core_updateAutoPointer(false);
+  CHECK(g_cursor.autoPointer == AUTO_POINTER_DESKTOP);
+  CHECK(lgInput_mouseButtonsHeld());
+  const unsigned int resumedAbsoluteCount = count(EV_ABSOLUTE);
+  core_handleMousePosition(55, 55);
+  CHECK(count(EV_ABSOLUTE) == resumedAbsoluteCount + 1);
+  g_cursor.buttons = 0;
+  CHECK(lgInput_mouseRelease(1));
+
+  lgInput_setTransport(NULL, NULL);
 }
 
 static void testExitReentry(void)
@@ -1093,6 +1275,7 @@ static const struct Test tests[] = {
   { "exit-guest"      , testExitGuest    },
   { "absolute-sync"   , testAbsoluteSync },
   { "auto-capture"    , testAutoCapture  },
+  { "auto-capture-mouse", testAutoCaptureMouse },
   { "exit-reentry"    , testExitReentry  },
   { "view-immediate"  , testViewImmediate},
   { "capture-pending" , testCapWait      },
