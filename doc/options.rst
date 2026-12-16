@@ -131,6 +131,9 @@ Common options
    * - ``input:autoCapture``
      - ``no``
      - Grab the keyboard inside the guest view and release it before exit
+   * - ``input:autoCaptureMouse``
+     - ``no``
+     - Capture the pointer while the Windows IDD guest cursor is hidden
    * - ``input:captureOnly``
      - ``no``
      - Enable guest input only while captured
