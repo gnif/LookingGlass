@@ -41,6 +41,7 @@ enum EvType
   EV_WARP,
   EV_GUEST,
   EV_MOTION,
+  EV_POSITION,
   EV_VALID,
   EV_KEY_GRAB,
   EV_KEY_UNGRAB,
@@ -317,10 +318,9 @@ static bool inputMousePosition(void * opaque, uint32_t x, uint32_t y,
     uint32_t width, uint32_t height)
 {
   (void)opaque;
-  (void)x;
-  (void)y;
   (void)width;
   (void)height;
+  push(EV_POSITION, x, y, false);
   return true;
 }
 
@@ -722,6 +722,60 @@ static void testViewImmediate(void)
   CHECK(count(EV_GUEST) == 1);
 }
 
+static void testMouseOnHover(void)
+{
+  bool absolute = true;
+  lgInput_setFallback(&inputOps, &absolute);
+  reset();
+  g_state.focused = false;
+  g_params.autoCapture = true;
+  core_setCursorInView(false);
+
+  core_handleMousePosition(50, 50);
+  CHECK(!g_cursor.inView && !g_cursor.draw);
+  CHECK(count(EV_POSITION) == 0);
+
+  g_params.mouseOnHover = true;
+  g_params.captureInputOnly = true;
+  core_handleMousePosition(50, 50);
+  CHECK(!g_cursor.inView);
+  CHECK(count(EV_POSITION) == 0);
+
+  g_params.captureInputOnly = false;
+  g_cursor.inWindow = false;
+  core_handleMousePosition(50, 50);
+  CHECK(!g_cursor.inView);
+  CHECK(count(EV_POSITION) == 0);
+
+  g_cursor.inWindow = true;
+  core_handleMousePosition(50, 50);
+  CHECK(g_cursor.inView && g_cursor.draw);
+  CHECK(count(EV_POSITION) == 1);
+  CHECK(m.ev[first(EV_POSITION)].x == 40);
+  CHECK(m.ev[first(EV_POSITION)].y == 30);
+  CHECK(count(EV_KEY_GRAB) == 0);
+  CHECK(count(EV_GRAB) == 0);
+
+  core_handleMousePosition(5, 5);
+  CHECK(!g_cursor.inView && !g_cursor.draw);
+  CHECK(count(EV_POSITION) == 1);
+
+  lgInput_setFallback(&inputOps, NULL);
+  setLocal(40, 50);
+  core_handleMousePosition(50, 50);
+  CHECK(g_cursor.inView && g_cursor.draw);
+  CHECK(count(EV_MOTION) == 1);
+  CHECK(m.ev[first(EV_MOTION)].x == 10);
+  core_handleMousePosition(55, 50);
+  CHECK(count(EV_MOTION) == 2);
+  CHECK(m.ev[m.count - 1].type == EV_MOTION);
+  CHECK(m.ev[m.count - 1].x == 5);
+
+  core_handleGuestMouseUpdate();
+  CHECK(count(EV_GUEST) == 0);
+  CHECK(count(EV_GRAB) == 0);
+}
+
 static void testCapWait(void)
 {
   reset();
@@ -1095,6 +1149,7 @@ static const struct Test tests[] = {
   { "auto-capture"    , testAutoCapture  },
   { "exit-reentry"    , testExitReentry  },
   { "view-immediate"  , testViewImmediate},
+  { "mouse-on-hover"  , testMouseOnHover },
   { "capture-pending" , testCapWait      },
   { "capture-revoked" , testCapRevoke    },
   { "capture-release" , testCapRelease   },

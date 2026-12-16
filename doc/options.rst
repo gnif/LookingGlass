@@ -134,6 +134,9 @@ Common options
    * - ``input:captureOnly``
      - ``no``
      - Enable guest input only while captured
+   * - ``input:mouseOnHover``
+     - ``no``
+     - Activate the guest cursor on hover, even when the client is unfocused
    * - ``input:grabKeyboard``
      - ``yes``
      - Grab the keyboard in capture mode
