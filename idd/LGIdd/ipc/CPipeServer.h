@@ -29,6 +29,7 @@
 #include "CClipboardChannel.h"
 #include "CSRWLock.h"
 #include "PipeMsg.h"
+#include "transport/IInputSource.h"
 
 class CDeviceContext;
 
@@ -96,6 +97,14 @@ class CPipeServer : private IPipeEndpointHandler,
     uint64_t      m_authorityMappingId[2] = {};
     uint64_t      m_authorityId[2]        = {};
 
+    InputPointerHint m_pointerHint;
+    uint32_t m_pointerSubscription = 0;
+    uint32_t m_pointerSample       = 0;
+    uint32_t m_pointerEpisode      = 0;
+    uint32_t m_helperSample        = 0;
+    uint32_t m_helperEpisode       = 0;
+    bool     m_pointerRecovery     = false;
+
     PSECURITY_DESCRIPTOR m_pipeSecurityDescriptor  = nullptr;
     SECURITY_ATTRIBUTES  m_pipeSecurity            = {};
     HANDLE               m_pendingClipboardMapping = nullptr;
@@ -143,6 +152,8 @@ class CPipeServer : private IPipeEndpointHandler,
     RecoveryDispatch SetRecovery(void * owner, uint64_t route,
       uint64_t session, uint32_t serial, bool active,
       bool replayIfUnavailable = true);
+
+    InputPointerHint GetPointerHint();
 
     CClipboardChannel& Clipboard() { return m_clipboard; }
     bool ClipboardKick(uint64_t epoch) override;

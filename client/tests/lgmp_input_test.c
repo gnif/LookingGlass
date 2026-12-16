@@ -20,7 +20,7 @@
 
 #include "../transports/LGMP/input.h"
 
-#include <LGProtocol/KVMFRInput.h>
+#include "common/KVMFRPointerHint.h"
 #include <LGProtocol/LGMPConfig.h>
 #include "common/debug.h"
 
@@ -50,6 +50,8 @@ typedef struct StatusTrace
   atomic_uint count;
   atomic_bool available;
   atomic_uint generation;
+  atomic_uint episode;
+  atomic_uint_fast64_t deadline;
 }
 StatusTrace;
 
@@ -68,6 +70,9 @@ typedef struct TestState
   const LG_InputOps       * ops;
   uint32_t                  clientID;
   uint32_t                  statusSerial;
+  uint32_t                  pointerSample;
+  uint32_t                  pointerMode;
+  uint32_t                  pointerAge;
   PLGMPMemory               statuses[TEST_MAX_STATUSES];
   unsigned                  statusCount;
   StatusTrace               status;
@@ -101,6 +106,8 @@ static void statusChanged(void * opaque, const LG_InputStatus * status)
 
   atomic_store(&trace->available, status->available);
   atomic_store(&trace->generation, status->generation);
+  atomic_store(&trace->episode, status->pointerHint.episode);
+  atomic_store(&trace->deadline, status->pointerHint.deadlineUs);
   atomic_fetch_add(&trace->count, 1);
 }
 
@@ -198,6 +205,15 @@ static bool postStatus(TestState * state, uint32_t endpointGeneration,
   status->streamEndpoint[0].bindingGeneration = state->streamEpoch;
   status->streamEndpoint[0].flags |=
     KVMFR_INPUT_STREAM_ENDPOINT_BOUND;
+
+  if (state->pointerSample)
+  {
+    status->version = KVMFR_INPUT_POINTER_HINT_VERSION;
+    status->statusReserved[0] = state->pointerMode;
+    status->streamReserved[KVMFR_INPUT_POINTER_EPISODE] = 1;
+    status->streamReserved[KVMFR_INPUT_POINTER_SAMPLE] = state->pointerSample;
+    status->streamReserved[KVMFR_INPUT_POINTER_AGE_MS] = state->pointerAge;
+  }
 
   if (++state->statusSerial == 0)
     ++state->statusSerial;
@@ -530,13 +546,88 @@ static bool testIdle(TestState * state)
   return true;
 }
 
-static bool stateInit(TestState * state)
+static bool testPointerMode(TestState * state)
+{
+  uint8_t data[LGMP_MSGS_SIZE] = { 0 };
+  uint32_t clientID = 0;
+  bool subscribed = false;
+  for (unsigned i = 0; i < TEST_WAIT_MS; ++i)
+  {
+    size_t size = sizeof(data);
+    const LGMP_STATUS result = lgmpHostReadDataWithSource(
+      state->queue, data, &size, &clientID);
+    if (result == LGMP_OK)
+    {
+      KVMFRInputPointerSubscription request;
+      CHECK(size == sizeof(request));
+      memcpy(&request, data, sizeof(request));
+      CHECK(request.type == KVMFR_INPUT_POINTER_HINT_SUBSCRIBE);
+      CHECK(request.version == KVMFR_INPUT_POINTER_HINT_VERSION);
+      CHECK(clientID == state->clientID);
+      CHECK(lgmpHostAckData(state->queue) == LGMP_OK);
+      subscribed = true;
+      break;
+    }
+    CHECK(result == LGMP_ERR_QUEUE_EMPTY);
+    CHECK(hostProcess(state));
+    usleep(1000);
+  }
+  CHECK(subscribed);
+
+  /* A v3 snapshot before negotiation completes remains usable. */
+  CHECK(postAvailable(state, 10));
+  CHECK(!atomic_load(&state->status.episode));
+
+  state->pointerMode = KVMFR_INPUT_POINTER_HIDDEN;
+  state->pointerSample = 1;
+  state->pointerAge = 490;
+  unsigned nextStatus = atomic_load(&state->status.count) + 1;
+  CHECK(postStatus(state, 10, 0, 0));
+  CHECK(waitStatus(state, nextStatus, true, 10));
+  CHECK(atomic_load(&state->status.episode) == 1);
+  const uint64_t deadline = atomic_load(&state->status.deadline);
+  CHECK(deadline != 0);
+
+  /* Reposting cached state cannot refresh the capture lease. */
+  state->pointerAge = 0;
+  CHECK(postStatus(state, 10, 0, 0));
+  CHECK(waitStatusEmpty(state));
+  CHECK(atomic_load(&state->status.deadline) == deadline);
+
+  /* The first wheel event must be relative even before any physical motion. */
+  CHECK(state->ops->mousePosition(state->input, 500, 500, 1000, 1000));
+  CHECK(state->ops->mouseModeBoundary(state->input, LG_INPUT_ENTER_RELATIVE));
+  CHECK(state->ops->mousePress(state->input, 4));
+  KVMFRInputMessage message;
+  CHECK(expectType(state, KVMFR_INPUT_MESSAGE_CLAIM, &message));
+  const uint32_t generation = message.generation;
+  CHECK(expectType(state, KVMFR_INPUT_MESSAGE_MOUSE_ABSOLUTE, &message));
+  CHECK(expectType(state, KVMFR_INPUT_MESSAGE_MOUSE_RELATIVE, &message));
+  CHECK(message.payload.mouseRelative.deltaX == 0);
+  CHECK(message.payload.mouseRelative.deltaY == 0);
+  CHECK(message.payload.mouseRelative.wheel == 0);
+  CHECK(expectType(state, KVMFR_INPUT_MESSAGE_MOUSE_RELATIVE, &message));
+  CHECK(message.payload.mouseRelative.wheel == 1);
+
+  state->pointerMode = KVMFR_INPUT_POINTER_VISIBLE;
+  state->pointerSample = 2;
+  nextStatus = atomic_load(&state->status.count) + 1;
+  CHECK(postStatus(state, 10, state->clientID, generation));
+  CHECK(waitStatus(state, nextStatus, true, 10));
+  CHECK(!atomic_load(&state->status.episode));
+  CHECK(resetAndRelease(state, generation));
+  return true;
+}
+
+static bool stateInit(TestState * state, bool pointerHint)
 {
   memset(state, 0, sizeof(*state));
   state->memory = MAP_FAILED;
   atomic_init(&state->status.count, 0);
   atomic_init(&state->status.available, false);
   atomic_init(&state->status.generation, 0);
+  atomic_init(&state->status.episode, 0);
+  atomic_init(&state->status.deadline, 0);
 
   state->memory = mmap(NULL, TEST_SHM_SIZE, PROT_READ | PROT_WRITE,
       MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -586,7 +677,7 @@ static bool stateInit(TestState * state)
   state->streamGeneration = 1;
 
   CHECK(lgmpInput_create(state->client, &state->input));
-  CHECK(lgmpInput_connect(state->input, state->clientID));
+  CHECK(lgmpInput_connect(state->input, state->clientID, pointerHint));
   state->ops = lgmpInput_getOps();
   CHECK(state->ops);
   state->ops->setStatusListener(state->input, statusChanged, &state->status);
@@ -715,13 +806,14 @@ tests[] =
   { "restart" , testRestart  },
   { "pressure", testPressure },
   { "idle"    , testIdle     },
+  { "pointer" , testPointerMode },
 };
 
 int main(int argc, char * argv[])
 {
   if (argc != 2)
   {
-    fprintf(stderr, "usage: %s <claim|blocked|restart|pressure|idle>\n",
+    fprintf(stderr, "usage: %s <claim|blocked|restart|pressure|idle|pointer>\n",
         argv[0]);
     return 2;
   }
@@ -741,7 +833,7 @@ int main(int argc, char * argv[])
 
   debug_init();
   TestState  state;
-  const bool initialized = stateInit(&state);
+  const bool initialized = stateInit(&state, test == testPointerMode);
   bool       passed      = initialized && test(&state);
   if (!stateFree(&state))
     passed = false;

@@ -173,6 +173,15 @@ void core_setGrab(bool enable)
   t.grab = enable;
 }
 
+void core_releaseAutoPointer(void)
+{
+}
+
+bool core_suppressAutoPointer(void)
+{
+  return false;
+}
+
 void core_setGrabQuiet(bool enable)
 {
   ++t.quietN;

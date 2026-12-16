@@ -354,6 +354,7 @@ struct LG_DisplayServerOps LGDS_Wayland =
   .ungrabPointer       = waylandUngrabPointer,
   .isPointerGrabbed    = waylandIsPointerGrabbed,
   .capturePointer      = waylandCapturePointer,
+  .tryCapturePointer   = waylandTryCapturePointer,
   .uncapturePointer    = waylandUncapturePointer,
   .isPointerCaptured   = waylandIsPointerCaptured,
   .grabKeyboard        = waylandGrabKeyboard,

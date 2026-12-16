@@ -28,6 +28,20 @@ struct InputSourceId
   uint32_t generation = 0;
 };
 
+struct InputPointerHint
+{
+  uint64_t sampledAtMs = 0;
+  uint32_t sample      = 0;
+  uint32_t episode     = 0;
+  uint8_t  mode        = 0;
+
+  bool operator==(const InputPointerHint& other) const
+  {
+    return sample == other.sample && episode == other.episode &&
+      mode == other.mode && sampledAtMs == other.sampledAtMs;
+  }
+};
+
 struct InputTargetState
 {
   uint64_t      state = 0;
@@ -36,6 +50,7 @@ struct InputTargetState
   bool          owned     = false;
   bool          keyboardLEDsValid = false;
   uint8_t       keyboardLEDs      = 0;
+  InputPointerHint pointerHint;
 };
 
 enum class InputResult

@@ -95,6 +95,8 @@ private:
   unsigned         m_streamDrainCursor   = 0;
   uint32_t         m_statusSerial        = 0;
   bool             m_statusDirty         = false;
+  bool             m_pointerStatusDirty  = false;
+  uint32_t         m_pointerClients[LGMP_MAX_CLIENTS] = {};
   std::atomic<bool> m_statusFailed       = false;
   Statistics       m_statistics         = {};
 
@@ -105,6 +107,7 @@ private:
   InputSourceId Owner() const;
   void UpdateTargetState(const InputTargetState& state);
   bool PublishStatus();
+  bool ReadPointerSubscriptions();
   void FlushStatus();
   void LogStatistics(ULONGLONG now);
   bool DrainStreamMessages(bool& received);

@@ -60,6 +60,12 @@ void lgInput_releaseButtons(void);
  * transaction. */
 void lgInput_releaseAll(void);
 
+/* Attach an eventfd to be notified when the active pointer hint changes. */
+void lgInput_setPointerEventFD(int fd);
+LG_InputPointerHint lgInput_pointerHint(void);
+bool lgInput_mouseModeBoundary(uint64_t binding, LG_InputMouseBoundary boundary);
+bool lgInput_mouseButtonsHeld(void);
+
 bool lgInput_mouseMotion(int32_t x, int32_t y);
 bool lgInput_mousePosition(uint32_t x, uint32_t y, uint32_t width,
     uint32_t height);

@@ -93,6 +93,7 @@ set(LGMP_INPUT_CASES
   restart
   pressure
   idle
+  pointer
 )
 foreach(name IN LISTS LGMP_INPUT_CASES)
   add_test(NAME lgmp-input-${name}
@@ -350,6 +351,7 @@ set(MOUSE_CASES
   exit-guest
   absolute-sync
   auto-capture
+  auto-capture-mouse
   exit-reentry
   view-immediate
   capture-pending

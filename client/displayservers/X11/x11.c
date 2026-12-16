@@ -2042,7 +2042,7 @@ static void x11PrintGrabError(const char * type, int dev, Status ret)
 
 }
 
-static bool x11GrabPointerLocked(void)
+static bool x11GrabPointerLocked(int attempts)
 {
   if (x11InputIsPointerGrabbed(&x11.input))
     return true;
@@ -2062,7 +2062,7 @@ static bool x11GrabPointerLocked(void)
   XISetMask(mask.mask, XI_Leave           );
 
   Status ret;
-  for(int retry = 0; retry < 10; ++retry)
+  for(int retry = 0; retry < attempts; ++retry)
   {
     ret = XIGrabDevice(
       x11.display,
@@ -2078,7 +2078,7 @@ static bool x11GrabPointerLocked(void)
     // on some WMs (i3) for an unknown reason the first grab attempt when
     // switching to a desktop that has LG on it fails with GrabFrozen, however
     // adding as short delay seems to resolve the issue.
-    if (ret == GrabFrozen && retry < 9)
+    if (ret == GrabFrozen && retry + 1 < attempts)
     {
       usleep(100000);
       continue;
@@ -2100,7 +2100,7 @@ static bool x11GrabPointerLocked(void)
 static void x11GrabPointer(void)
 {
   LG_LOCK(x11.pointerLock);
-  x11GrabPointerLocked();
+  x11GrabPointerLocked(10);
   LG_UNLOCK(x11.pointerLock);
 }
 
@@ -2135,9 +2135,18 @@ static bool x11IsPointerGrabbed(void)
 static void x11CapturePointer(void)
 {
   LG_LOCK(x11.pointerLock);
-  const bool active = x11GrabPointerLocked();
+  const bool active = x11GrabPointerLocked(10);
   atomic_store_explicit(&x11.captureActive, active, memory_order_release);
   LG_UNLOCK(x11.pointerLock);
+}
+
+static bool x11TryCapturePointer(void)
+{
+  LG_LOCK(x11.pointerLock);
+  const bool active = x11GrabPointerLocked(1);
+  atomic_store_explicit(&x11.captureActive, active, memory_order_release);
+  LG_UNLOCK(x11.pointerLock);
+  return active;
 }
 
 static void x11UncapturePointer(void)
@@ -2210,6 +2219,20 @@ static void x11WarpPointer(int x, int y, bool exiting)
       x, y);
 
   XSync(x11.display, False);
+}
+
+static bool x11GetPointerPosition(double * x, double * y)
+{
+  Window root, child;
+  double rootX, rootY;
+  XIButtonState buttons = { 0 };
+  XIModifierState modifiers;
+  XIGroupState group;
+  const bool result = XIQueryPointer(x11.display, x11.pointerDev, x11.window,
+      &root, &child, &rootX, &rootY, x, y, &buttons, &modifiers, &group);
+  if (buttons.mask)
+    XFree(buttons.mask);
+  return result;
 }
 
 static void x11RealignPointer(void)
@@ -2330,8 +2353,10 @@ struct LG_DisplayServerOps LGDS_X11 =
   .ungrabPointer       = x11UngrabPointer,
   .isPointerGrabbed    = x11IsPointerGrabbed,
   .capturePointer      = x11CapturePointer,
+  .tryCapturePointer   = x11TryCapturePointer,
   .uncapturePointer    = x11UncapturePointer,
   .isPointerCaptured   = x11IsPointerCaptured,
+  .getPointerPosition = x11GetPointerPosition,
   .getKeyLabel         = x11GetKeyLabel,
   .grabKeyboard        = x11GrabKeyboard,
   .ungrabKeyboard      = x11UngrabKeyboard,

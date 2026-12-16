@@ -218,8 +218,12 @@ struct LG_DisplayServerOps
   bool (*isPointerGrabbed)(void);
   /* (un)capturePointer is used do toggle special cursor tracking in capture mode */
   void (*capturePointer)(void);
+  /* Submit a pointer-only capture without blocking on grab retries. */
+  bool (*tryCapturePointer)(void);
   void (*uncapturePointer)(void);
   bool (*isPointerCaptured)(void);
+  /* Read a fresh surface-local position after releasing an automatic grab. */
+  bool (*getPointerPosition)(double * x, double * y);
 
   /* get the active keymap's display label for the provided Linux keycode */
   bool (*getKeyLabel)(int sc, char * label, size_t size);

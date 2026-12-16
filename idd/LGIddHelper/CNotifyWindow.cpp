@@ -19,6 +19,7 @@
  */
 
 #include "CNotifyWindow.h"
+#include "CPipeClient.h"
 #include "CClipboardManager.h"
 #include "CConfigWindow.h"
 #include "Resources.h"
@@ -26,6 +27,8 @@
 #include <new>
 #include <windowsx.h>
 #include <strsafe.h>
+
+#include <wtsapi32.h>
 
 #define WM_NOTIFY_ICON         (WM_USER)
 #define WM_CLEAN_UP_CONFIG     (WM_USER+1)
@@ -37,6 +40,7 @@
 #define ID_MENU_SHOW_CONFIG 3001
 
 #define ID_DISPLAY_CHECK_TIMER 1
+#define ID_POINTER_HINT_TIMER  2
 #define DISPLAY_SETTLE_DELAY   250
 #define DISPLAY_RETRY_DELAY    1000
 #define DISPLAY_CHECK_INTERVAL 5000
@@ -134,6 +138,14 @@ LRESULT CNotifyWindow::handleMessage(UINT uMsg, WPARAM wParam, LPARAM lParam)
       scheduleDisplayCheck(DISPLAY_SETTLE_DELAY);
     return 0;
 
+  case WM_WTSSESSION_CHANGE:
+    if (wParam == WTS_SESSION_LOCK || wParam == WTS_CONSOLE_DISCONNECT)
+      m_pointerSessionLocked = true;
+    else if (wParam == WTS_SESSION_UNLOCK || wParam == WTS_CONSOLE_CONNECT)
+      m_pointerSessionLocked = false;
+    g_pipe.SamplePointerHint(m_pointerSessionLocked);
+    return 0;
+
   case WM_DISPLAYCHANGE:
     if (!m_recoveryActive)
     {
@@ -144,6 +156,10 @@ LRESULT CNotifyWindow::handleMessage(UINT uMsg, WPARAM wParam, LPARAM lParam)
   case WM_TIMER:
     switch (wParam)
     {
+    case ID_POINTER_HINT_TIMER:
+      g_pipe.SamplePointerHint(m_pointerSessionLocked);
+      return 0;
+
     case ID_DISPLAY_CHECK_TIMER:
       KillTimer(m_hwnd, ID_DISPLAY_CHECK_TIMER);
       if (m_recoveryActive)
@@ -180,6 +196,9 @@ LRESULT CNotifyWindow::onCreate()
   ChangeWindowMessageFilterEx(m_hwnd, s_taskbarCreated, MSGFLT_ALLOW, NULL);
 
   registerIcon();
+  SetTimer(m_hwnd, ID_POINTER_HINT_TIMER, 16, nullptr);
+  m_pointerSessionNotifications = WTSRegisterSessionNotification(
+    m_hwnd, NOTIFY_FOR_THIS_SESSION) != FALSE;
   return 0;
 }
 
@@ -196,6 +215,9 @@ LRESULT CNotifyWindow::onDestroy()
   if (m_clipboard)
     m_clipboard->Shutdown();
   KillTimer(m_hwnd, ID_DISPLAY_CHECK_TIMER);
+  KillTimer(m_hwnd, ID_POINTER_HINT_TIMER);
+  if (m_pointerSessionNotifications)
+    WTSUnRegisterSessionNotification(m_hwnd);
   Shell_NotifyIcon(NIM_DELETE, &m_iconData);
   return 0;
 }

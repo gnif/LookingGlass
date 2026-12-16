@@ -18,6 +18,9 @@
  * Temple Place, Suite 330, Boston, MA 02111-1307 USA
  */
 
+#include <algorithm>
+#include <iterator>
+
 #include <ntstatus.h>
 
 #include "transport/lgmp/CLGMPInputTransport.h"
@@ -31,7 +34,7 @@
 #include "CSRWLock.h"
 #include "Seq.h"
 
-#include <LGProtocol/KVMFRInput.h>
+#include "common/KVMFRPointerHint.h"
 #include <LGProtocol/LGMPConfig.h>
 
 #include <avrt.h>
@@ -161,6 +164,7 @@ void CLGMPInputTransport::DeInit()
   }
   m_streamGeneration  = 0;
   m_streamDrainCursor = 0;
+  memset(m_pointerClients, 0, sizeof(m_pointerClients));
   m_queue = nullptr;
 }
 
@@ -330,21 +334,57 @@ void CLGMPInputTransport::UpdateTargetState(
   const InputTargetState& state)
 {
   CSRWExclusiveLock lock(m_statusLock);
-  if (state.state             == m_targetState.state             &&
-      state.available         == m_targetState.available         &&
-      state.owned             == m_targetState.owned             &&
-      state.keyboardLEDsValid == m_targetState.keyboardLEDsValid &&
-      state.keyboardLEDs      == m_targetState.keyboardLEDs      &&
-      state.owner.client      == m_targetState.owner.client      &&
-      state.owner.generation  == m_targetState.owner.generation)
-    return;
+  if (!(state.pointerHint == m_targetState.pointerHint))
+    m_pointerStatusDirty = true;
+  if (state.state             != m_targetState.state             ||
+      state.available         != m_targetState.available         ||
+      state.owned             != m_targetState.owned             ||
+      state.keyboardLEDsValid != m_targetState.keyboardLEDsValid ||
+      state.keyboardLEDs      != m_targetState.keyboardLEDs      ||
+      state.owner.client      != m_targetState.owner.client      ||
+      state.owner.generation  != m_targetState.owner.generation)
+    m_statusDirty = true;
 
   if (state.state != m_targetState.state)
-  {
     Seq::Inc(m_endpointGeneration);
-  }
   m_targetState = state;
-  m_statusDirty = true;
+}
+
+bool CLGMPInputTransport::ReadPointerSubscriptions()
+{
+  for (unsigned int i = 0; i < LGMP_MAX_CLIENTS; ++i)
+  {
+    uint8_t data[LGMP_MSGS_SIZE] = {};
+    size_t size = sizeof(data);
+    uint32_t clientID = 0;
+    const LGMP_STATUS result = lgmpHostReadDataWithSource(
+      m_queue, data, &size, &clientID);
+    if (result == LGMP_ERR_QUEUE_EMPTY)
+      return true;
+    if (result != LGMP_OK || lgmpHostAckData(m_queue) != LGMP_OK)
+      return false;
+
+    KVMFRInputPointerSubscription request = {};
+    if (!clientID || size != sizeof(request))
+      continue;
+    memcpy(&request, data, sizeof(request));
+    if (request.type != KVMFR_INPUT_POINTER_HINT_SUBSCRIBE ||
+        request.version != KVMFR_INPUT_POINTER_HINT_VERSION)
+      continue;
+
+    CSRWExclusiveLock lock(m_statusLock);
+    auto existing = std::find(std::begin(m_pointerClients),
+      std::end(m_pointerClients), clientID);
+    if (existing == std::end(m_pointerClients))
+      existing = std::find(std::begin(m_pointerClients),
+        std::end(m_pointerClients), 0U);
+    if (existing != std::end(m_pointerClients))
+    {
+      *existing = clientID;
+      m_pointerStatusDirty = true;
+    }
+  }
+  return true;
 }
 
 bool CLGMPInputTransport::PublishStatus()
@@ -359,22 +399,31 @@ bool CLGMPInputTransport::PublishStatus()
   CSRWSharedLock streamLock(m_streamLock);
   CSRWExclusiveLock lock(m_statusLock);
 
-  if (lgmpHostQueueNewSubs(m_queue))
+  if (lgmpHostQueueNewSubs(m_queue) || streamChanged)
     m_statusDirty = true;
-  if (streamChanged)
-    m_statusDirty = true;
-  if (!m_statusDirty || !lgmpHostQueueHasSubs(m_queue))
+  if (m_statusDirty)
+    m_pointerStatusDirty = true;
+  if (!m_statusDirty && !m_pointerStatusDirty)
     return true;
 
-  PLGMPMemory memory = nullptr;
-  for (PLGMPMemory candidate : m_statusMemory)
-    if (!lgmpHostQueuePayloadPending(m_queue, candidate))
-    {
-      memory = candidate;
-      break;
-    }
-  if (!memory)
-    return true;
+  uint32_t active[LGMP_MAX_CLIENTS] = {};
+  unsigned int count = 0;
+  if (lgmpHostGetClientIDs(m_queue, active, &count) != LGMP_OK)
+    return false;
+  for (uint32_t& subscriber : m_pointerClients)
+    if (subscriber && std::find(active, active + count, subscriber) ==
+        active + count)
+      subscriber = 0;
+
+  uint32_t legacy[LGMP_MAX_CLIENTS] = {};
+  uint32_t pointer[LGMP_MAX_CLIENTS] = {};
+  unsigned int legacyCount = 0, pointerCount = 0;
+  for (unsigned int i = 0; i < count; ++i)
+    if (std::find(std::begin(m_pointerClients), std::end(m_pointerClients),
+        active[i]) != std::end(m_pointerClients))
+      pointer[pointerCount++] = active[i];
+    else
+      legacy[legacyCount++] = active[i];
 
   const bool available = m_targetState.available;
   KVMFRInputStatus status = {};
@@ -417,22 +466,59 @@ bool CLGMPInputTransport::PublishStatus()
       exported.flags |= KVMFR_INPUT_STREAM_ENDPOINT_BOUND;
     }
   }
-  memcpy(lgmpHostMemPtr(memory), &status, sizeof(status));
+  const auto post = [&](const uint32_t * clients, unsigned int count,
+    bool& dirty)
+  {
+    if (!dirty || !count)
+    {
+      dirty = false;
+      return true;
+    }
 
-  const uint32_t serial = Seq::Next(m_statusSerial);
-  const LGMP_STATUS result = lgmpHostQueuePost(m_queue, serial, memory);
-  if (result == LGMP_OK)
-  {
-    m_statusSerial = serial;
-    m_statusDirty  = false;
-  }
-  else if (result != LGMP_ERR_QUEUE_FULL)
-  {
-    DEBUG_WARN("lgmpHostQueuePost Failed (Input Status): %s",
-      lgmpStatusString(result));
+    PLGMPMemory memory = nullptr;
+    for (PLGMPMemory candidate : m_statusMemory)
+      if (!lgmpHostQueuePayloadPending(m_queue, candidate))
+      {
+        memory = candidate;
+        break;
+      }
+    if (!memory)
+      return true;
+
+    memcpy(lgmpHostMemPtr(memory), &status, sizeof(status));
+    const uint32_t serial = Seq::Next(m_statusSerial);
+    unsigned int recipients = 0;
+    const LGMP_STATUS result = lgmpHostQueuePostForClients(
+      m_queue, serial, memory, clients, count, &recipients);
+    if (result == LGMP_OK)
+    {
+      if (recipients)
+        m_statusSerial = serial;
+      dirty = false;
+    }
+    else if (result != LGMP_ERR_QUEUE_FULL)
+    {
+      DEBUG_WARN("lgmpHostQueuePost Failed (Input Status): %s",
+        lgmpStatusString(result));
+      return false;
+    }
+    return true;
+  };
+
+  if (!post(legacy, legacyCount, m_statusDirty))
     return false;
+
+  status.version = KVMFR_INPUT_POINTER_HINT_VERSION;
+  const auto& hint = m_targetState.pointerHint;
+  const uint64_t age = GetTickCount64() - hint.sampledAtMs;
+  if (available && hint.sample && age < KVMFR_INPUT_POINTER_HINT_MAX_AGE_MS)
+  {
+    status.statusReserved[0] = hint.mode;
+    status.streamReserved[KVMFR_INPUT_POINTER_EPISODE] = hint.episode;
+    status.streamReserved[KVMFR_INPUT_POINTER_SAMPLE]  = hint.sample;
+    status.streamReserved[KVMFR_INPUT_POINTER_AGE_MS]  = static_cast<uint32_t>(age);
   }
-  return true;
+  return post(pointer, pointerCount, m_pointerStatusDirty);
 }
 
 void CLGMPInputTransport::FlushStatus()
@@ -983,6 +1069,11 @@ void CLGMPInputTransport::Thread()
   bool failed = false;
   for (;;)
   {
+    if (!ReadPointerSubscriptions())
+    {
+      failed = true;
+      break;
+    }
     CheckOwner();
     bool streamReceived = false;
     if (!DrainStreamMessages(streamReceived))

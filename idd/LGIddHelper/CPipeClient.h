@@ -22,6 +22,7 @@
 
 #include <windows.h>
 #include <stdint.h>
+#include <atomic>
 
 #include "CPipeEndpoint.h"
 #include "CClipboardChannel.h"
@@ -50,6 +51,25 @@ private:
   LGPipeMsg m_displayMode       = {};
   uint64_t  m_displayModeSerial = 0;
   bool      m_hasDisplayMode    = false;
+
+  CSRWLock  m_pointerLock;
+  HANDLE    m_pointerStop = nullptr;
+  HANDLE    m_pointerWake = nullptr;
+  HANDLE    m_pointerThread = nullptr;
+  LGPipeMsg m_pointerPending = {};
+  std::atomic<uint32_t> m_pointerSubscription { 0 };
+
+  // The notification window owns sampling state.
+  uint64_t  m_pointerPublishedAt = 0;
+  uint32_t  m_pointerPublishedMode = 0;
+  uint32_t  m_pointerSample = 0;
+  uint32_t  m_pointerEpisode = 0;
+  uint32_t  m_pointerPublishedSubscription = 0;
+
+  bool StartPointerSender();
+  void StopPointerSender();
+  static DWORD WINAPI PointerSenderProc(void * context);
+  void PublishPointerHint(uint32_t subscription, uint32_t mode);
 
   bool      m_recoveryActive    = false;
   bool      m_hasRecoveryStatus = false;
@@ -105,6 +125,7 @@ public:
   bool ClipboardKick(uint64_t epoch) override;
   void ClipboardResetPeer(uint64_t epoch, uint32_t reason) override;
 
+  void SamplePointerHint(bool sessionLocked);
   void ReloadSettings();
   bool EnsureOnlyDisplay();
 };

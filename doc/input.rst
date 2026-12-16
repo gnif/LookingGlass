@@ -72,13 +72,23 @@ Automatic keyboard capture is disabled by ``input:captureOnly=yes``. It also
 keeps the keyboard grabbed while a mouse button is held so that dragging does
 not unexpectedly leave the guest.
 
-This is separate from full mouse capture: the pointer remains in normal
-absolute mode. Use regular capture mode when an application requires relative
-mouse input.
-
 ``input:grabKeyboardOnFocus`` instead keeps the keyboard grabbed while the
 guest view is active. ``input:grabKeyboard`` controls whether full capture
 mode grabs the keyboard.
+
+Automatic mouse capture
+-----------------------
+
+Set ``input:autoCaptureMouse=yes`` to send relative mouse movement while the
+Windows system cursor is hidden. This uses Windows IDD input. It applies to
+any application that hides the system cursor. If the cursor hides during an
+absolute drag, Looking Glass keeps sending absolute positions until the held
+mouse buttons are released.
+
+Looking Glass releases the pointer when the Windows cursor reappears, the
+client loses focus, or you press the capture key. Keyboard capture has its own
+settings. With keyboard grabbing disabled, Alt+Tab switches to Linux apps and
+releases the pointer.
 
 .. _client_input_spice:
 

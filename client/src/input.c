@@ -25,6 +25,8 @@
 
 #include <linux/input.h>
 #include <stdatomic.h>
+#include <sys/eventfd.h>
+#include <errno.h>
 
 struct InputBinding
 {
@@ -36,6 +38,7 @@ struct InputBinding
   uint8_t             keyboardLEDs;
   uint32_t            epoch;
   uint32_t            generation;
+  LG_InputPointerHint pointerHint;
 };
 
 static struct
@@ -45,6 +48,7 @@ static struct
   LG_Lock   keyboardLEDsDispatch;
   LG_Lock   availabilityDispatch;
   uint32_t  nextBindingEpoch;
+  int       pointerEventFD;
 
   LGInputKeyboardLEDsFn keyboardLEDsCallback;
   void                  * keyboardLEDsOpaque;
@@ -218,6 +222,17 @@ static bool syncKeyboardLEDsNL(void)
       (leds & LG_KEYBOARD_LED_SCROLL_LOCK) != 0);
 }
 
+static void signalPointerNL(void)
+{
+  if (l_input.pointerEventFD < 0)
+    return;
+
+  int result;
+  do
+    result = eventfd_write(l_input.pointerEventFD, 1);
+  while (result < 0 && errno == EINTR);
+}
+
 static bool updateActiveNL(bool dropActive)
 {
   const struct InputBinding next =
@@ -230,6 +245,11 @@ static bool updateActiveNL(bool dropActive)
   {
     const bool keyboardLEDsChanged =
       !keyboardLEDsEqual(&next, &l_input.active);
+    if (l_input.active.pointerHint.episode != next.pointerHint.episode ||
+        l_input.active.pointerHint.deadlineUs != next.pointerHint.deadlineUs ||
+        l_input.active.pointerHint.binding != next.pointerHint.binding ||
+        l_input.active.generation != next.generation)
+      signalPointerNL();
     l_input.active = next;
     return keyboardLEDsChanged;
   }
@@ -243,6 +263,7 @@ static bool updateActiveNL(bool dropActive)
   else
     resetActiveNL();
   l_input.active = next;
+  signalPointerNL();
 
   if (l_input.active.ops)
   {
@@ -282,6 +303,9 @@ static bool updateStatusNL(struct InputBinding * binding,
     status->keyboardLEDsValid;
   binding->keyboardLEDs      = status->keyboardLEDs;
   binding->generation        = status->generation;
+  binding->pointerHint       = status->pointerHint;
+  if (wasActive && !status->available)
+    signalPointerNL();
   updateActiveNL(false);
   if (generationChanged)
     syncKeyboardLEDsNL();
@@ -333,6 +357,7 @@ void lgInput_init(void)
   l_input.active                    = (struct InputBinding) { 0 };
   l_input.useTransport              = true;
   l_input.notifiedAvailable         = false;
+  l_input.pointerEventFD            = -1;
   l_input.keyboardLEDsSyncEnabled   = false;
   l_input.desiredKeyboardLEDsValid  = false;
   l_input.desiredKeyboardLEDs       = 0;
@@ -628,6 +653,44 @@ void lgInput_releaseAll(void)
   releaseKeysNL();
   releaseButtonsNL();
   LG_UNLOCK_EXCLUSIVE(l_input.activeLock);
+}
+
+void lgInput_setPointerEventFD(int fd)
+{
+  LG_LOCK_EXCLUSIVE(l_input.activeLock);
+  l_input.pointerEventFD = fd;
+  signalPointerNL();
+  LG_UNLOCK_EXCLUSIVE(l_input.activeLock);
+}
+
+static uint64_t pointerBindingNL(void)
+{
+  return ((uint64_t)l_input.active.epoch << 32) |
+    (uint32_t)l_input.active.pointerHint.binding;
+}
+
+LG_InputPointerHint lgInput_pointerHint(void)
+{
+  LG_LOCK_SHARED(l_input.activeLock);
+  LG_InputPointerHint hint = l_input.active.pointerHint;
+  hint.binding = pointerBindingNL();
+  LG_UNLOCK_SHARED(l_input.activeLock);
+  return hint;
+}
+
+bool lgInput_mouseModeBoundary(uint64_t binding, LG_InputMouseBoundary boundary)
+{
+  LG_LOCK_SHARED(l_input.activeLock);
+  const bool result = binding == pointerBindingNL() && l_input.active.ops &&
+    l_input.active.ops->mouseModeBoundary &&
+    l_input.active.ops->mouseModeBoundary(l_input.active.opaque, boundary);
+  LG_UNLOCK_SHARED(l_input.activeLock);
+  return result;
+}
+
+bool lgInput_mouseButtonsHeld(void)
+{
+  return atomic_load_explicit(&l_input.buttons, memory_order_relaxed) != 0;
 }
 
 bool lgInput_mouseMotion(int32_t x, int32_t y)
