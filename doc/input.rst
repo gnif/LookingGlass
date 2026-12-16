@@ -22,6 +22,12 @@ Normal input
 Move the pointer into the guest view to use absolute desktop input. This keeps
 the guest pointer aligned without requiring capture.
 
+Launch the client with ``input:mouseOnHover=yes`` to activate and move the
+guest cursor as soon as the pointer enters the guest view, even when the
+client window is unfocused. Keyboard input and mouse clicks still require
+window focus. This option applies to normal input and respects
+``input:captureOnly=yes``.
+
 Direct IDD input supports keyboard input, media keys, and up to 32 mouse
 buttons. SPICE fallback uses relative mouse input and supports fewer extra
 buttons.

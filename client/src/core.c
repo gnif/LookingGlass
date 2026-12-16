@@ -57,6 +57,12 @@ static bool isInView(void)
     g_cursor.pos.y <  g_state.dstRect.y + g_state.dstRect.h;
 }
 
+static bool mouseHoverActive(void)
+{
+  return g_params.mouseOnHover && !g_cursor.grab && g_cursor.inWindow &&
+    g_cursor.valid && g_state.posInfoValid && g_state.dstRect.valid;
+}
+
 static int exitPos(double pos, int edge)
 {
   return pos < edge ? floor(pos) : ceil(pos);
@@ -265,7 +271,9 @@ void core_setCursorInView(bool enable)
        g_state.ignoreInput || !g_state.posInfoValid || app_isOverlayMode()))
     cancelExit(enable ? "view" : "state");
 
-  if (enable && !g_state.focused)
+  if (enable && !g_state.focused &&
+      (!mouseHoverActive() || !isInView() || !core_inputEnabled() ||
+       app_isOverlayMode()))
   {
     MTRACE("view skip=focus");
     return;
@@ -708,6 +716,10 @@ void core_handleGuestMouseUpdate(void)
   if (lgInput_supports(LG_INPUT_SUPPORT_MOUSE_ABSOLUTE))
     return;
 
+  // Guest updates must not warp the host pointer during unfocused hover.
+  if (g_params.mouseOnHover && !g_state.focused)
+    return;
+
   struct DoublePoint localPos;
   if (!util_guestCurToLocal(&localPos))
   {
@@ -744,7 +756,7 @@ static void handleMouseAbsolute(bool inputEnabled, bool absolute)
 {
   if (g_cursor.grab || !g_cursor.inWindow || !g_cursor.valid ||
       !g_state.haveSrcSize || !g_state.posInfoValid ||
-      !g_state.focused || g_cursor.realigning ||
+      (!g_state.focused && !mouseHoverActive()) || g_cursor.realigning ||
       app_isOverlayMode() || !inputEnabled || !absolute)
     return;
 
@@ -793,9 +805,10 @@ void core_handleMousePosition(double x, double y)
   const bool inputEnabled = core_inputEnabled();
   const bool absolute     = inputEnabled &&
     lgInput_supports(LG_INPUT_SUPPORT_MOUSE_ABSOLUTE);
+  const bool hover        = !g_state.focused && mouseHoverActive();
   const bool canTrack     = !g_cursor.grab && g_cursor.inWindow &&
     g_state.haveSrcSize && g_state.posInfoValid &&
-    g_state.dstRect.valid && g_state.focused &&
+    g_state.dstRect.valid && (g_state.focused || hover) &&
     !app_isOverlayMode() && inputEnabled;
   if (canTrack && !g_cursor.realigning)
   {
@@ -803,12 +816,19 @@ void core_handleMousePosition(double x, double y)
     if (g_cursor.viewReq != inView || g_cursor.inView != inView)
     {
       core_setCursorInView(inView);
+      if (hover && inView)
+        g_cursor.realign = true;
       allowPrediction = false;
       g_cursor.motionValid = true;
     }
   }
 
   handleMouseAbsolute(inputEnabled, absolute);
+
+  // Normal window motion supplies the deltas for relative-only providers.
+  if (hover && canTrack && !absolute && g_cursor.inView && !g_cursor.realigning)
+    core_handleMouseNormal(allowPrediction ? ex : 0.0,
+                           allowPrediction ? ey : 0.0);
 
   if (!canTrack)
   {
@@ -884,6 +904,9 @@ void core_handleMouseNormal(double ex, double ey)
 
   const bool absolute =
     lgInput_supports(LG_INPUT_SUPPORT_MOUSE_ABSOLUTE);
+  if (!g_state.focused && g_params.mouseOnHover &&
+      (!mouseHoverActive() || !core_inputEnabled() || !isInView()))
+    return;
 
   // prevent cursor handling outside of capture if the position is not known
   if (!g_cursor.guest.valid)
@@ -925,7 +948,7 @@ void core_handleMouseNormal(double ex, double ey)
     ey *= g_cursor.scale.y;
   }
 
-  bool testExit = true;
+  bool testExit = g_state.focused;
   bool didExit = false;
   const bool inView = isInView();
   if (!g_cursor.inView)
@@ -938,12 +961,7 @@ void core_handleMouseNormal(double ex, double ey)
       return;
   }
 
-  /*
-   * do not pass mouse events to the guest if we do not have focus, this must be
-   * done after the inView test has been performed so that when focus is gained
-   * we know if we should be drawing the cursor.
-   */
-  if (!g_state.focused)
+  if (!g_state.focused && !g_params.mouseOnHover)
   {
     core_setCursorInView(inView);
     return;

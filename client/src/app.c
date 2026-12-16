@@ -336,7 +336,7 @@ void app_handleEnterEvent(bool entered)
     g_cursor.realign = true;
     if (g_cursor.grab)
       core_setCursorInView(true);
-    else
+    else if (g_state.focused)
       core_handleMouseAbsolute();
   }
   else
@@ -394,7 +394,8 @@ void app_handleButtonPressInternal(int button)
     return;
   }
 
-  if (!core_inputEnabled() || !g_cursor.inView || !g_cursor.viewReq)
+  if (!core_inputEnabled() || !g_cursor.inView || !g_cursor.viewReq ||
+      (g_params.mouseOnHover && !g_state.focused))
     return;
 
   core_handleMouseAbsolute();

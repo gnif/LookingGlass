@@ -352,6 +352,7 @@ set(MOUSE_CASES
   auto-capture
   exit-reentry
   view-immediate
+  mouse-on-hover
   capture-pending
   capture-revoked
   capture-release
